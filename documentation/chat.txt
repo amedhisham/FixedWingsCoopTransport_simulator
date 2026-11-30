@@ -1,0 +1,406 @@
+CHAT TRANSCRIPT — Exploring the solution space of non-stop flying carriers
+Date: 6 November 2026
+Paper discussed: P. van Goor, C. Gabellieri, A. Franchi, "The Geometry of
+Coordinated Trajectories for Non-Stop Flying Carriers Holding a
+Cable-Suspended Load," IEEE Control Systems Letters, vol. 10, 2026,
+pp. 2209-2214, DOI 10.1109/LCSYS.2026.3721674
+
+======================================================================
+USER: read this  [PDF of the paper attached]
+======================================================================
+
+CLAUDE:
+
+THE PROBLEM
+n >= 3 carriers hold a rigid load through taut cables attached at fixed
+points. The cables must always produce a fixed wrench (force + torque)
+that cancels gravity, while:
+  - every carrier moves along a smooth, periodic path,
+  - each carrier's velocity is never zero,
+  - every cable tension stays positive.
+Cable lengths are fixed, so carrier motion is set by the cable direction
+q_i in S^2; "the carrier never stops" means "q_i never stops changing".
+
+THE MAIN IDEAS
+1. Admissible forces form a manifold. All force configurations giving
+   the right wrench are f = G^+ w_d + N*lambda (N spans the null space of
+   the grasp matrix G). Requiring no zero cable force gives
+   M_lambda in R^(3n-6): lambda-space minus n affine subspaces.
+2. Path-connected (Corollary 1). For n >= 4 with no n-1 attachment points
+   collinear (Lemma 1), each forbidden set has codimension 3; removing
+   codimension >= 2 cannot disconnect a manifold (Lemma 2). Any two valid
+   configurations can be joined by a valid path.
+3. Each carrier can move freely. The map lambda -> q_i has rank 2
+   everywhere: any carrier can move in any direction while the others
+   compensate.
+4. Immersions (Theorem 2). Problem 1 is solved by any smooth
+   lambda: S^1 -> M_lambda with every q_i o lambda an immersion (paths may
+   self-cross, but cannot stop or have corners).
+5. Linear solution (Proposition 1). lambda(t) = A (cos t, sin t)^T works if
+   for each cable P_i N A has rank 2 and P_i G^+ w_d is not in
+   Im(P_i N A). A random A satisfies this almost surely.
+
+SIMULATIONS
+- Ideal kinematics, n = 5, randomized attachments: pose error at
+  numerical-noise level; min tension 0.56 N.
+- n = 10, realistic dynamics (second-order carriers, PID tracking,
+  spring-damper cables, attachments on a 1.2 m circle): small pose
+  deviations, mm-level vertical sag from unmodelled stretch; worst errors
+  1.1 N force and 0.11 Nm torque; cables occasionally slack in practice
+  although min planned tension is 0.11 N.
+- Key point: carrier paths cross the plane of the attachment points,
+  impossible with the earlier method [11] (half-space restriction).
+
+NOTES AS A READER
+- The linear solution still uses planar forces: each f_i(t) traces an
+  ellipse in an affine plane not through the origin. The advance over
+  [11] is that planes are chosen jointly and freely, with no half-space
+  restriction; the general theory allows much more.
+- Lemma 2's proof is brief (existence of a suitable slice chart is
+  asserted); the result itself is standard.
+- Possible wrong citation: the non-stop problem is said to be
+  "introduced in [3]", but [3] is the suspended-beam paper with hovering
+  multirotors; probably should be [10].
+- No feedback on load pose: offline planning; carriers' tracking only.
+  [12] (Girardello et al.) addresses online load-pose control.
+- Code is public on Codeberg (link in Sec. IV).
+
+======================================================================
+USER: so we want to explore the solution space M_lambda, techniques
+suggestion?
+======================================================================
+
+CLAUDE:
+
+1. STRUCTURE TO EXPLOIT FIRST
+- Bare M_lambda is simple: R^(3n-6) minus codimension-3 sets -> connected
+  and simply connected; all lambda-loops deform into each other.
+- Real constraints come from what Problem 1 leaves out:
+  * min tension ||f_i|| >= T_min: solid tubes around removed subspaces
+    (nonconvex);
+  * max tension ||f_i|| <= T_max: second-order cone (convex, bounded);
+  * speed band v_stall <= l_i ||dq_i/dt|| <= v_max (what matters for
+    fixed-wing);
+  * turn-rate/curvature limits, inter-carrier separation, cable-cable
+    clearance.
+- Time reparameterization is free: wrench doesn't depend on timing.
+  Design the geometric loop first, timing s(t) second. All carriers
+  share s(t), so the ratio max||dq_i/ds|| / min||dq_i/ds|| is a geometric
+  property no retiming can change — a good fixed-wing objective.
+- Hidden topology: closed immersed curves on S^2 fall into two classes up
+  to deformation without stopping (pi_1(SO(3)) = Z_2). Linear solution
+  gives simple closed curves; figure-eights are in the other class and
+  can't be reached by continuation without a stop/cusp.
+
+2. RICHER LOOP PARAMETERIZATIONS + OPTIMIZATION
+   lambda(t) = a_0 + sum_{m=1}^{M} (A_m cos mt + B_m sin mt)
+   Offset a_0 shifts internal-force bias; harmonics give lobes,
+   figure-eights, multiple windings; periodic B-splines for local
+   control. Solve an NLP at collocation points (CasADi/IPOPT, fmincon).
+   Objectives: max min tension margin; min speed ratio; min integral of
+   ||d2q_i||^2 or curvature; min tension variation. Barriers:
+   -log(||f_i||^2 - T_min^2); -log||(I - q_i q_i^T) P_i N dlambda||^2.
+
+3. PRESCRIBE-THEN-SOLVE (REDUNDANCY RESOLUTION)
+- n >= 6: prescribe every carrier's path (e.g. loiter circles), solve
+  G diag(q_1..q_n) T = w_d (6 linear eqs, n tensions); check T > 0 by LP
+  feasibility along the loop.
+- n < 6: prescribe 1-2 carriers, integrate
+  dlambda = (Dq_1)^+ dq_1_desired + null-space term (pushing others away
+  from stopping and tension limits); close the loop by shooting.
+
+4. SAMPLING AND DIVERSITY SEARCH
+- Monte Carlo over (A, a_0, harmonics); record min tension, speed ratio,
+  workspace extent, plane crossing, clearance.
+- Quality-diversity (MAP-Elites, CMA-ME): best solution per cell of a
+  behaviour-descriptor grid.
+
+5. CONTINUATION AND HOMOTOPY
+- Vary T_min, w_d, b_i, n and track the optimum; bifurcations show where
+  families merge or die.
+- Find the critical T_min at which the feasible set disconnects
+  (Corollary 1 only covers T_min = 0).
+
+6. SYMMETRY REDUCTION
+   Equal attachments on a circle have Z_n symmetry: look for equivariant
+   loops (lambda(t + 2pi/n) = lambda(t) with carriers relabelled by one).
+   Search space shrinks ~n-fold; natural robust "formation" orbits.
+
+7. VISUALIZATION
+- n = 3: M_lambda is R^3 minus 3 points; plot directly.
+- Larger n: 2D/3D slices colored by min||f_i||, or per-carrier S^2
+  projections with speed.
+- Discrete invariants: path class, self-intersections, braid of carrier
+  paths over one period.
+
+8. WHERE TOPOLOGY REALLY APPEARS
+   With carrier/cable collision exclusions in 3D, collision-free periodic
+   motions split into braid classes (switching would force cables to
+   cross). Most interesting geometric extension and most practical.
+
+Suggested start: Fourier NLP + prescribe-then-solve.
+
+======================================================================
+USER: i don't want both solutions because they assume a prior on the
+lambda or the trajectory, i want to explore the possible solutions and
+see how they behave etc, and yes of course constraints will be added,
+avoiding collisions, minimum speed..etc
+======================================================================
+
+CLAUDE:
+
+0. WHAT "NO PRIOR" MEANS IN PRACTICE
+   Use a complete discretization (N sample points with periodic finite
+   differences/splines, N large; or Fourier order M increased until
+   results stabilize). Remove redundancies: reparameterization/starting
+   phase (fix arc length) and common time scaling (only direction
+   dlambda/||dlambda|| matters for shared constraints).
+
+1. SPLIT CONSTRAINTS BY WHAT THEY DEPEND ON
+   lambda only (configuration): tension bounds; carrier-carrier,
+     carrier-cable, cable-cable clearance; load collision; workspace
+   lambda + direction: non-stop; speed band (ratios of ||Dq_i dlambda||)
+   lambda, dlambda, d2lambda: turn rate / curvature
+   Positions p_i = b_i + l_i q_i(lambda) depend on lambda only, so all
+   collision constraints are configuration constraints -> set C. Velocity
+   constraints define admissible directions K(lambda) in S^(k-1).
+   A solution = closed curve in C whose direction always stays in K.
+
+2. EXPLORE C
+- Sample C (rejection or hit-and-run), compute persistent homology
+  (Ripser, GUDHI): H_0 = disconnected regions, H_1 = holes loops wind
+  around = discrete families.
+- Expected shape (heuristic, dimension counting):
+  * zero tension, carrier-carrier contact: ~codim 3, no new families
+    (large thickening margins could change that);
+  * cable-cable contact: ~codim 1 walls with edges; edges are
+    carrier-cable contacts (~codim 2);
+  * overall: expect braid-like families; load body is a solid obstacle
+    loops must go around (as in Fig. 1b). Verify numerically.
+- Parameter sweeps over T_min, margins, w_d, b_i, l_i: watch families
+  appear, merge, vanish.
+
+3. EXPLORE K(lambda)
+   Each carrier rules out directions near a (k-2)-dim subspace (where it
+   stops); speed band narrows K further. K is symmetric (v and -v), but a
+   loop's velocity must turn all the way around. Local criterion: a small
+   loop through lambda needs a connected piece of K(lambda) containing a
+   direction and its opposite (curvature limits add a min loop size).
+   Gives a map of loop-capable regions and dead zones.
+
+4. GLOBAL SEARCH WITHOUT A TEMPLATE
+   (a) Graph search over (lambda, u): roadmap, feasible short arcs,
+       enumerate cycles, refine -> catalogue of loops across families.
+   (b) Random sampling of loops (reflective HMC, Langevin with barriers)
+       -> statistics of typical feasible loops.
+   Dimensions k = 3n-6: n = 3 grid exhaustively; n = 4-5 sampling works;
+   n = 10 (k = 24) hard globally -> rely on TDA + local refinement.
+
+5. CATALOGUE AND DESCRIBE BEHAVIOUR
+   Discrete invariants: closed braid of carriers; per-carrier S^2 class
+   and self-intersections; side of load/attachment plane.
+   Continuous: min tension margin, speed ratio, max turn rate, min
+   clearance, swept volume, robustness (perturbation margin).
+   Cluster, labelled by invariants.
+
+Suggested order: n = 3 — grid C, map K, cycle search.
+
+======================================================================
+USER: i don't get the searching technique, is it just random sampling?
+idk like cma es? how exactly do you search
+======================================================================
+
+CLAUDE:
+
+Not just random sampling, and not CMA-ES. Random sampling is step 1 of 4.
+
+WHY NOT SAMPLE WHOLE LOOPS?
+A random loop in 9-24 dims is almost never feasible everywhere.
+Sample small feasible pieces and stitch them into loops.
+
+THE METHOD: ROADMAP GRAPH + CYCLE DETECTION (PRM idea, adapted to loops)
+
+Step 1 — Sample nodes: random lambda kept if in C; at each, random unit
+headings u kept if in K(lambda). Node = (lambda, u). Heading is in the
+node so loops have no corners (a sharp turn might pass through a
+direction where some carrier stops).
+
+Step 2 — Connect nearby nodes: nearest neighbours (metric mixing
+position and heading); cubic Hermite spline leaving lambda_a along u_a,
+arriving at lambda_b along u_b; check densely (C, K, curvature); if OK
+add directed edge a -> b. Reverse edge free: (b, -u_b) -> (a, -u_a).
+
+Step 3 — Find cycles: every directed cycle is a feasible, smooth closed
+path = candidate solution. Shortest path from each node back to itself
+(cost: length or negative margin), or Johnson's algorithm (capped).
+
+Step 4 — Refine and classify: resample finely, local gradient-based
+smoothing + push from constraint boundaries (family unchanged), compute
+invariants, dedupe.
+
+Pseudocode:
+  nodes = []
+  repeat N times:
+      lambda = random point;     if lambda not in C: continue
+      repeat m times:
+          u = random unit vector; if u in K(lambda):
+              nodes.add((lambda,u)), nodes.add((lambda,-u))
+  for a in nodes:
+      for b in nearest_neighbours(a, k_nn):
+          g = hermite(lambda_a, u_a, lambda_b, u_b)
+          if feasible_along(g):          # C, K, curvature checked densely
+              add_edge(a -> b, cost(g))
+  loops = []
+  for a in nodes:
+      path = shortest_path(successors(a) -> a)
+      if path: loops.add(path)
+  loops = dedupe(classify(refine(l)) for l in loops)
+
+Exploration: as samples grow, finds with probability -> 1 every family
+of loops with some slack (feasible under small perturbations).
+
+CMA-ES: an optimizer — parameterize, define objective, converge to ONE
+solution per run; restarts rediscover the same families; no coverage
+guarantee. Useful as a gradient-free refiner in step 4, or inside
+quality-diversity (CMA-ME / MAP-Elites), which needs a parameterization.
+
+n = 3: k = 3, step 1 can be a dense grid over lambda and headings (S^2);
+graph and loops plottable in 3D.
+
+======================================================================
+USER: papers on this?  [re: "probabilistic roadmap (PRM) idea from
+motion planning"]
+======================================================================
+
+CLAUDE:
+The cycle-search variant is my own adaptation; no paper I know uses PRM
+for periodic orbits like this. The pieces come from established work.
+
+Sampling-based planning (steps 1-2):
+- Kavraki, Svestka, Latombe, Overmars, "Probabilistic roadmaps for path
+  planning in high-dimensional configuration spaces," IEEE Trans. Robot.
+  Autom., 1996. Original PRM.
+- Hsu, Latombe, Kurniawati, "On the probabilistic foundations of
+  probabilistic roadmap planning," IJRR, 2006. Why PRM works; narrow
+  passages (relevant for large tension margins).
+- LaValle & Kuffner, "Randomized kinodynamic planning," IJRR, 2001.
+  Velocity constraints (why nodes include heading).
+- Karaman & Frazzoli, "Sampling-based algorithms for optimal motion
+  planning," IJRR, 2011. PRM*/RRT*, neighbour-count guarantees.
+- LaValle, Planning Algorithms, Cambridge UP, 2006 (free online).
+  Ch. 5 and 14.
+
+Cycle enumeration (step 3):
+- Johnson, "Finding all the elementary circuits of a directed graph,"
+  SIAM J. Computing, 1975. (MATLAB allcycles, NetworkX simple_cycles.)
+
+Topological classification (step 5):
+- Bhattacharya, Likhachev, Kumar, "Topological constraints in
+  search-based robot path planning," Autonomous Robots 33(3):273-290,
+  2012. Homology classes; planning restricted to/avoiding classes;
+  least-cost path per class; 2D, 3D, D-dim. Closest match.
+- Pokorny, Hawasly, Ramamoorthy, "Topological trajectory classification
+  with filtrations of simplicial complexes and persistent homology,"
+  IJRR 35:204-223, 2016. Needs only collision-free samples; evaluated in
+  2-, 3-, 4-, 6-dim configuration spaces.
+- Mavrogiannis & Knepper, "Multi-agent path topology in support of
+  socially competent navigation planning," IJRR 38, 2019. Topological
+  braids for multi-agent paths.
+
+Cables and tethers:
+- Kim, Bhattacharya, Kumar, "Path planning for a tethered mobile robot,"
+  ICRA 2014. (Cited from memory — double-check.)
+
+If only two: LaValle (Ch. 5, 14) and Bhattacharya et al. 2012.
+
+======================================================================
+USER: okay i think i get, it's an idea borrowed from motion planning in
+spaces
+======================================================================
+
+CLAUDE:
+Yes. M_lambda (with constraints) plays the configuration space; loops
+are paths in it. Differences from standard motion planning:
+- No start or goal: target is cycles, not an A->B path.
+- Heading is part of the state: matching headings at joints guarantees
+  smooth loops with no carrier stopping.
+- Abstract space: obstacles live in lambda-space; each check maps lambda
+  to carrier/cable positions and tests them in physical 3D.
+Sampling, local connections, graph search, topological classification
+carry over, and so does the theory on coverage, sample counts, narrow
+passages.
+
+======================================================================
+USER: can we combine this with MAP elites?
+======================================================================
+
+CLAUDE:
+Yes: the roadmap finds loops; MAP-Elites organizes them and pushes
+toward unseen behaviours.
+
+ARCHIVE: 2-3 behaviour descriptors.
+- Discrete: carrier braid class, attachment-plane crossing, per-carrier
+  S^2 class.
+- Continuous: vertical excursion, swept volume, speed ratio, closeness
+  of tensions to T_min.
+Fitness (best per cell): min constraint margin, energy, or smoothness.
+Descriptors choose what you look at, not what solutions look like.
+
+COMBINED LOOP
+1. Seeding: roadmap -> cycles -> refine -> descriptors -> archive.
+2. Variation (prior-free, roadmap-based):
+   - Splice: replace a segment between two loop nodes by a different
+     roadmap path between them (large/structural; can change class).
+   - Crossover: where two elites pass close with similar headings, cut
+     and swap halves.
+   - Local deformation: smooth bump over a stretch (same family).
+3. Repair: short local optimization back to feasibility; discard if it
+   fails.
+4. Insert if cell empty or child fitter.
+5. Feedback: densify roadmap near regions likely to fill empty cells
+   (e.g. near elites in neighbouring cells). Repeat from 2.
+
+  roadmap = build_prm()
+  archive = {}
+  for loop in refine(cycles(roadmap)):
+      insert(archive, loop)
+  repeat:
+      parent = random_elite(archive)
+      child  = choose([splice(parent, roadmap),
+                       crossover(parent, random_elite(archive)),
+                       bump(parent)])
+      child  = repair(child)            # local optimization
+      if child is feasible:
+          insert(archive, child)        # by descriptors, keep fitter
+      if stagnating:
+          densify(roadmap, near=frontier_of(archive))
+
+WHY BETTER THAN EITHER ALONE
+- PRM alone: unorganized pile, biased to easy, well-sampled regions.
+- MAP-Elites alone: needs a parameterization; random loops waste almost
+  all evaluations on infeasible candidates.
+- Together: feasible seeds and structural mutations + organization and
+  pressure toward unexplored behaviours.
+
+CAVEATS
+- Braid/curve-class descriptors cost more; start with cheap continuous
+  ones.
+- Unknown number of classes: CVT-MAP-Elites or a growing unstructured
+  archive instead of a fixed grid.
+- Keep only feasible elites; optionally a second archive of
+  near-feasible loops as stepping stones.
+
+REFERENCES (from memory — verify)
+- Mouret & Clune, "Illuminating search spaces by mapping elites,"
+  arXiv 2015.
+- Vassiliades, Chatzilygeroudis, Mouret, "Using centroidal Voronoi
+  tessellations to scale up the MAP-Elites algorithm," IEEE Trans. Evol.
+  Comput., 2018.
+- Fontaine et al., "Covariance matrix adaptation for the rapid
+  illumination of behavior space," GECCO 2020. (CMA-ME)
+- Fontaine & Nikolaidis, "Differentiable quality diversity," NeurIPS
+  2021.
+- pyribs: Python library implementing these algorithms.
+
+======================================================================
+END OF TRANSCRIPT

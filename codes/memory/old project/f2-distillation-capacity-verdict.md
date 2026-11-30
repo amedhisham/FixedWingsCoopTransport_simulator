@@ -1,0 +1,46 @@
+---
+name: f2-distillation-capacity-verdict
+description: "DECISIVE (2026-09-01): supervised distillation proves the F2 joint-direction wall is PPO OPTIMIZATION, not capacity — one net fits both single-task expert maps to R^2~0.99. Fix = seed RL from a BC net, don't grow it."
+metadata:
+  node_type: memory
+  type: project
+  originSessionId: e49cf5f7-ad57-4237-adbd-51d78f2ea4a7
+  modified: 2026-09-01T11:25:10.664Z
+---
+
+**THE QUESTION:** joint RL couldn't fit {+y quintic, +x+y custom} together. Two candidates left after aliasing was ruled out: (A) CAPACITY (net can't REPRESENT both maps) vs (B) PPO OPTIMIZATION (map is representable but policy-gradient can't FIND it). Aliasing is OUT because the **reference trajectory is in the obs** -> the two datasets live in DISJOINT obs regions -> the joint map is a genuine separable function (user's own argument).
+
+**THE PROBE (distill_test.py, 2026-09-01):** roll each single-task EXPERT deterministically on its own traj over N_ROLL desync seeds -> harvest (raw obs -> expert MEAN action) pairs -> SUPERVISED-fit ONE student net to both. PPO removed; supervised fit == the memorization test. ch_y solves +y (harvest 30400 pairs, 0 blow), customxy_ch5 solves +x+y (56000 pairs, 0 blow). SOLO fit = per-expert MSE floor; JOINT = one net both. Widths [(256,256),(512,512)], 400 epochs.
+
+**RESULT — CAPACITY EXONERATED:**
+```
+              solo R2   joint R2   joint/solo MSE
+256: yquintic  0.996  ->  0.989        2.99
+     xy_custom 0.995  ->  0.994        1.25
+512: yquintic  0.998  ->  0.996        2.06
+     xy_custom 0.998  ->  0.998        1.08
+```
+One net represents BOTH maps to **R^2 ~= 0.99 at 256 wide**. The scary-looking `joint/solo=2.99` is 3x of a NEGLIGIBLE error (joint MSE 0.0014 vs solo 0.0005); R^2 barely moves. **The tell is the width sweep: 256->512 SHRINKS the ratio (2.99->2.06, 1.25->1.08) and lifts joint R^2** — if capacity were binding, more width would be NEEDED and the gap would persist/grow; instead it vanishes. So the residual net CAN hold multi-direction coordination; the barrier is that **PPO can't FIND the representable solution** — off-basin exploration blows up.
+
+**WHY THE JOINT RL FAILED (user's mechanism, 2026-09-01):** the two trajs were BLOWING UP during joint training, and the blowups came LATER -> more accumulated dense punishment (the survive-longer==more-penalty pathology). Same feasibility/incentive trap as the curriculum rungs [[f2-shear-precursor-rewards]]: a dense penalty + fixed -100 terminal makes surviving-then-blowing worse than blowing early -> early-death gradient, no path to the good basin. So "PPO can't find it" is concretely THIS incentive landscape, not a mysterious optimizer failure.
+
+**THE FIX — seed the search, DON'T grow the net:** behavior-clone both experts into one net (exactly this distillation, but KEEP the student), then RL fine-tune FROM it (KL-regularized) so PPO starts INSIDE the good basin instead of exploring into blowups. Immediate confirmation step: BC the joint net + roll it CLOSED-LOOP (scale_test) on +y AND +x+y — open-loop R^2=0.99 proves representable, the closed-loop roll proves the representable solution is STABLE. If it holds both, we effectively already have a multi-direction policy and RL's only job becomes SURPASSING the experts, not discovering them. This closes the loop with [[f2-axis-generalization]] (capacity was inferentially closed; now PROVEN) and [[f2-overfit-adapt-experiment]] (the rungs).
+
+**TOOLING:** distill_test.py — harvest experts over desync seeds, solo-vs-joint fit at WIDTHS, report per-expert MSE + R^2 + joint/solo ratio. `flush=True` added (was block-buffered -> zero visibility till exit; run with `python -u` for live output). Fits are on CPU; `cuda.is_available()=True` and the fit phase (dense batched regression) WOULD benefit from GPU (harvest is FMU-bound, CPU-only). MSE is aggregate over all 10 action dims (dw dominates by magnitude) — a per-head split is available if a verdict is ever ambiguous, but R^2~0.99 per group is unambiguous here.
+
+**Thesis relevance:** clean result — the residual CAN represent multi-direction cooperative control; the wall is RL EXPLORATION on a blowup-prone landscape (scaffolding/curriculum/BC-seeding territory), not representational capacity.
+
+**THESIS-READY RERUN + PRESENTATION DECISION (2026-10-01).** Re-ran distill_test.py for the thesis section — SAME verdict, clean numbers (deterministic run): 256-wide yquintic solo MSE 0.00050 / joint 0.00132 (R² 0.996/0.989), xy_custom 0.00111/0.00136 (R² 0.995/0.994); 512-wide all R² 0.996-0.998. **One net reproduces BOTH experts, R² ≥ 0.989 at both widths.**
+- **PRESENTATION (user, IMPORTANT — the joint/solo RATIO is MISLEADING):** the scary `joint/solo = 2.67` for yquintic is 2.67× of a TINY floor (yquintic is the easy, low-variance 1 m move). In ABSOLUTE terms the joint student does ~EQUALLY on both (joint MSE 0.00132 vs 0.00136) and R² is near-identical — the ratio difference is purely that yquintic had less room below it. **So headline R² (variance-normalized, both ~1), NOT the ratio.** Thesis changes: dropped the joint/solo column from the results table; the bar chart is now **R² (linear, y 0.9-1.0)** not log-MSE-with-ratio; convergence plot switched **log→linear**. (Log scale + ratio both DRAMATIZE a negligible gap → "struggles on yquintic", which is false.)
+- **SCOPE (user, explicit):** this is OFFLINE REPRESENTABILITY only — supervised fit on the obs the experts visit, NOT closed-loop. Closed-loop distillation is much harder (distribution shift, needs DAgger) → **left for FUTURE WORK**. The thesis claim is "combining is possible IN PRINCIPLE," not a deployed controller. (User rejected adding a closed-loop deployment/flight plot for exactly this reason.)
+- **THESIS:** section **5.2.3.6 "Behavior Cloning (BC) of multiple policies"** (05-results-and-discussion.tex) = 2 tables (trajectories + solo/joint MSE & R²) + **5 figures** (convergence 256 & 512 linear, R² bars both-widths, predicted-vs-expert scatter 256 & 512). Figures in figures/fig-f2-bc-distill-{convergence-256,convergence-512,r2,scatter-256,scatter-512}.png. Compiles clean (111 pages). Captions lead with R²/diagonal-fit, no ratio language; user writes the prose.
+- **TRAJECTORIES (for citing):** yquintic = residual_mappo_overfit_ch_y.pt, +y quintic [0,1,0] 1.0 m, hold1/ramp16, 19 s, 30 384 pairs. xy_custom = residual_mappo_overfit_customxy_ch5.pt, +x+y custom [20,20,0] 28.28 m, hold5/ramp25, 35 s, 55 984 pairs. Both 4 desync rollouts, 0 blowups.
+
+**distill_test.py TOOLING (2026-10-01):** CACHE (distill_cache.pt, ~54 MB — harvest pairs + fit results/students/curves; USE_CACHE loads instantly so plot tweaks never re-harvest/re-fit); SAVE_DIR/SHOW/SAVE_DPI auto-save every fig as "<title>.png" (title-based `_fig_name`/`save_all_figs`, path-illegal chars stripped); write_report → distill_report.txt (trajectories + MSE/R² table + verdict); per-width plots loop ALL WIDTHS (plot_loss linear, plot_mse_bars R², plot_scatter). fit() returns loss history; harvest() returns blowup count.
+
+**SESSION EVAL-PLOTTING TOOLING (2026-09-25..10-01) — reusable thesis-figure helpers added across the eval scripts:**
+- **Shared SAVE mechanism** in deploy_compare.py, scale_test.py, demo_desync.py, distill_test.py: `SAVE_DIR`/`SAVE_DPI`/`SHOW` + `save_all_figs`/`_fig_name` — paste a dir, every open figure auto-saves as "<figure title>.png" (bypasses the unusable Qt/Tk save dialog). Filenames keep spaces/—/· , strip only / \ : * ? " < > |.
+- **deploy_compare.py:** top-view (X-Y) flag (`TOP_VIEW`), optimizer-only figures (`OPT_TRAJ_PLOT`: X-Y traj + λ + vnorms), pure-reference per-axis figures (`REF_PLOT`), `MOVE_ROT` (deg) wired so the title shows move ORIENTATION (Δroll/pitch/yaw) next to move dir (rpy stripped from saved filename). Overlay convention (see [[../claude_memory]] / feedback-overlay-plot-style): optimizer = WIDE faded SOLID underneath, net = THIN opaque DASHED on top (matches documentation/overlay_load.png) — neither hides the other.
+- **scale_test.py:** top-view for USE_CUSTOM/USE_DEFAULT; **USE_DEFAULT** added (built-in piecewise straight-line, traj=None via lambda, 25 s horizon NOT T_END=35); per-mode timing-breakdown print (`hold + ramp + hold_end = end`, hold_end derived from end).
+- **demo_desync.py FIXED:** was crashing on ALL nets — (1) load_policy didn't infer hidden width (built default 128 vs the 256-wide nets) and (2) POLICY_PATH pointed at the 44-dim residual_mappo_r4base.pt which CAN'T run on the current 98-dim env. Fix: infer hidden from state_dict + default POLICY_PATH=residual_mappo_r4base_wide.pt (98-dim). Added top-view. NOTE residual_mappo_r4base_wide.pt is a function-preserving widening of r4base (verified BIT-IDENTICAL outputs: om[:44] match, extra 54 dims zero-weighted) — the old 44-dim r4base can't run post obs-space-growth.
+- **Figure_2_desync digitized:** the old F2 single-traj desync (base controller, no RL) Load tracking figure had no stored MSE → digitized from pixels (gridline scale + analytic ref, offset anchored to the drawn dashed line): **Load MSE ≈ 0.34 m² (RMSE ≈ 0.59 m)**, per-axis RMSE X 0.53 / Y 0.22 / Z 0.11; error ~0 until t≈13 s then dominated by the post-15 s spiral. Estimate ±0.03 m² (pixel precision); it's a digitized value, not the original computed number.
