@@ -433,3 +433,97 @@ All of these must match the airframe chosen for Modules 1–2.
   v and p are integrated in this module; R comes from Module 2.
 - Note: p is not used by any force yet (w uniform, f_ext = 0); it will be once the wind is a field w(t, p) or the
   cable is attached.
+
+---
+---
+
+# Part C: Parameter data — Aerosonde UAV (sourcing status, 2026-11-30)
+
+Covers the "[ ] sourced from: ______" blanks in §1.2.1, §1.2.2, §1.2.3, §2.2 and §3.2. **Not yet filled in there**:
+first the set must be adopted (C.3) and converted FRD → FLU (C.4, issue 5).
+
+## C.1 Sources found
+
+1. **Beard & McLain, *Small Unmanned Aircraft: Theory and Practice* (2012), Appendix E, Table E.2, p. 276** —
+   PDF in the project root (`dokumen.pub_small-unmanned-aircraft-theory-and-practice-course-booknbsped-9781400840601.pdf`).
+   The PDF's text extraction scrambles the table columns; the values below were rebuilt from the value order and
+   cross-checked against recall. **[ ] Verify once against the printed page.**
+2. **The book's companion simulator code**, `mavsim_python/parameters/aerosonde_parameters.py` in
+   https://github.com/randybeard/mavsim_public (now shown as `byu-magicc/mavsim_public`, branch `main`; read
+   2026-11-30). Raw file:
+   https://raw.githubusercontent.com/randybeard/mavsim_public/main/mavsim_python/parameters/aerosonde_parameters.py
+   The file gives no provenance for its values and does not say they replace the book's.
+
+## C.2 The two sets side by side (FRD, B&M convention — NOT yet converted to our FLU)
+
+| Quantity | Book (2012, Table E.2) | Repository (mavsim_public) | Used in |
+|---|---|---|---|
+| m [kg] | 13.5 | **11** | §3.2 |
+| J_x, J_y, J_z, J_xz [kg·m²] | 0.8244, 1.135, 1.759, 0.1204 | same | §2.2 |
+| S [m²], b [m], c̄ [m] | 0.55, 2.8956, 0.18994 | same | §1.2.2, §1.2.3 |
+| ρ [kg/m³] | 1.2682 | same | §1.2.3 |
+| e (Oswald) | 0.9 | same | §3.2 (k) |
+| C_L0 | 0.28 | 0.23 | §3 (see issue 1) |
+| C_D0 | 0.03 | 0.0424 | §3.2 |
+| C_m0 | −0.02338 | **0.0135** | §1.2.2 |
+| C_Lα | 3.45 | **5.61** | §3.2 |
+| C_Dα | 0.30 | 0.132 | not used (simplified polar) |
+| C_mα | −0.38 | **−2.74** | §1.2.2 |
+| C_Lq / C_Dq | 0 / 0 | 7.95 / 0 | not used (§3.3) |
+| C_mq | −3.6 | **−38.21** | §1.2.2 |
+| C_Lδe / C_Dδe | −0.36 / 0 | 0.13 / 0.0135 | not used (§3.3) |
+| C_mδe | −0.5 | −0.99 | §1.2.1 |
+| M, α0, ε (stall blending) | 50, 0.4712, 0.1592 | 50, 0.47, 0.16 | not used (§3.3 discussion) |
+| C_Dp | 0.0437 | 0.043 | not used |
+| C_Y0, C_ℓ0, C_n0 | 0, 0, 0 | 0, 0, 0 | §1.2.2 |
+| C_Yβ | −0.98 | −0.98 | §3.2 |
+| C_ℓβ / C_nβ | −0.12 / 0.25 | −0.13 / 0.073 | §1.2.2 |
+| C_ℓp / C_np | −0.26 / 0.022 | −0.51 / 0.069 | §1.2.2 |
+| C_ℓr / C_nr | 0.14 / −0.35 | 0.25 / −0.095 | §1.2.2 |
+| C_Yp / C_Yr | 0 / 0 | 0 / 0 | not used (§3.3) |
+| C_ℓδa / C_nδa | 0.08 / 0.06 | 0.17 / **−0.011** (sign flipped) | §1.2.1 |
+| C_ℓδr / C_nδr | 0.105 / −0.032 | 0.0024 / −0.069 | §1.2.1 |
+| C_Yδa / C_Yδr | 0 / −0.17 | 0.075 / **0.19** (sign flipped) | not used (§3.3) |
+| Propulsion | S_prop = 0.2027 m², k_motor = 80, k_Tp = 0, k_Ω = 0, C_prop = 1.0 | motor + propeller model: D_prop = 20 in, KV = 145 RPM/V, R_motor = 0.042 Ω, i0 = 1.5 A, 12 cells (V_max = 3.7·12 V), C_T0..2, C_Q0..2 fits | not used (T is a direct input) |
+
+Derived (my calculation): AR = b²/S ≈ 15.2 → k = 1/(π e AR) ≈ 0.023 (same for both sets).
+
+The two sets describe noticeably different aircraft: pitch stiffness 7× higher, pitch damping 10× higher, two
+control derivatives with flipped sign.
+
+## C.3 Recommendation (pending adoption)
+
+**Use the repository set**: it is the authors' current simulator, and it is more physically plausible — e.g. the
+textbook finite-wing lift slope 2π AR/(AR + 2) ≈ 5.5 /rad for AR ≈ 15.2 (my calculation) matches the repository's
+C_Lα = 5.61; the book's 3.45 is unusually low. Caveat: no stated provenance in the file.
+**[ ] Decision: adopt the repository set?**
+
+## C.4 Issues raised
+
+1. **Module 3 has no C_L0.** Our polar is C_L = C_Lα α (paper's simplified form), but the Aerosonde is cambered:
+   C_L0 = 0.23 (repo) / 0.28 (book). Dropping it shifts trim α by C_L0/C_Lα ≈ 2.3° (repo) / 4.6° (book) (my
+   calculation). Module 3 should probably become C_L = C_L0 + C_Lα α (and C_D = C_D0 + k C_L² consistent with it).
+   [ ] To decide.
+2. **Missing from both sources:**
+   - **Deflection limits** δ_a,max, δ_e,max, δ_r,max — not in the table nor the repo parameter file
+     (`control_parameters.py` holds only zero placeholders). [ ] Source elsewhere.
+   - **T_max** — B&M model thrust through a motor/propeller model instead. Could be derived from it (repo motor +
+     prop fit, at V_max), or taken from elsewhere; our T is a direct input. [ ] Separate discussion.
+3. **Airframe mismatch with the paper.** Aerosonde: ~11–13.5 kg, b ≈ 2.9 m, S = 0.55 m². Paper Sec. V: 2 kg,
+   S = 0.25 m² (Class A: 3 kg, 0.80 m²). Fine for open-loop sanity tests. For reproducing the paper's validation
+   example later, mixing the paper's translational numbers with Aerosonde moment numbers would be inconsistent —
+   ties into the parked "airframe choice" (PROJECT_PLAN §7.1).
+4. **Unused terms available.** Both sets include force rate/control terms (C_Lq, C_Lδe, C_Dδe, C_Yδa, C_Yδr …) and
+   stall-blending parameters (M, α0, ε) — exactly what the §3.3 fidelity FLAG asks for later.
+5. **FRD → FLU conversion pending** (parked, PROJECT_PLAN §7.1) — must be done before any value goes into §1–§3:
+   C_m, C_n rows flip sign (paper footnote 2), I_xz flips sign (§2.2, my derivation), and the signs of β, the rates
+   (p, q, r) and the deflections (δ_a, δ_e, δ_r) must be checked against B&M's definitions.
+6. **Book table extraction** — see C.1: verify the printed page once.
+
+## C.5 Next step (agreed 2026-11-30)
+
+**Open-loop sanity tests, no tether, basics only:** Modules 1–3 as Warp kernels with parameters from a config,
+constant (or simple scheduled) T and u, f_ext = 0, w = 0. E.g. gliding with T = 0, constant-input climb or turn;
+check signs, energy, and the analytically checkable pieces (air data, exp map + Taylor branch, renormalisation, free
+fall with aerodynamics off). Requires first: C.3 decision, C.4 issue 1 (C_L0) and issue 5 (FRD → FLU); limits
+(issue 2) can be placeholders for open-loop tests.

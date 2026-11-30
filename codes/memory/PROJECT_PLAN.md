@@ -1,7 +1,7 @@
 # Cooperative transport with non-stop fixed-wing carriers — project plan and context
 
 Handoff document for Claude Code. It records what has been decided, what was discussed, and what is parked for later.
-Last updated: 2026-11-25.
+Last updated: 2026-11-30.
 
 ---
 
@@ -11,6 +11,17 @@ Last updated: 2026-11-25.
 - **Never give a definition or an equation without explaining its origin or derivation.** If it is taken from a paper, say which equation and section. If it is derived, show the steps.
 - **Mark anything you derive yourself** (not in the papers) as such, so we can check it together.
 - **Current focus: the physics engine/simulator only** (§4, step 1). Algorithms, search methods and learning are decided later (§7). Do not start on them unless asked.
+
+Working style (added 2026-11-30, from the sessions on Windows):
+- **One thing at a time.** Short, focused replies on the current item. When a side point feels urgent, add it to the parked list (§7.1) instead of raising it now.
+- **No option menus.** Don't throw multiple-choice questions at me; discuss in prose and give a recommendation.
+- **Never jump to implementation.** No code unless I ask for it.
+- **Module workflow for the simulator.** We walk the inverse-dynamics steps of Franchi & Gabellieri **backwards** (Step 9 → Step 0) and build the forward simulator as **modules**. A module is a complete physical unit, not one per paper step (e.g. Steps 9 + 8 form Module 1): extend the current module when the next step belongs to it. Each module is fully specified before moving on: inputs, states and initial conditions, environment, constants and data to source, equations inside, discretisation, output, assumptions, open items. After each module, do a quick **NVIDIA Warp red-flag check** and record it in the module.
+- **`codes/memory/SIM_MODEL_NOTES.md` is the bible**: the reference for implementation and debugging. Every module must be crystal clear and traceable to paper equations.
+- Only call something "not new" if it already appeared in the steps covered so far.
+- **Editing the notes:** no shell or regex scripts, and no long chains of tiny edits; make a change in one go. Ask before adding to the notes unless I asked for it.
+- **Fidelity:** simplifications in the simulator (linear polar, dropped terms, etc.) are provisional. The simulator is the ground truth and RL will exploit any model error, so flag every simplification and note what the higher-fidelity replacement would be.
+- For the current simulator work: ignore van Goor's paper, and don't infer anything from the old project folder (`codes/memory/old project/`).
 
 ---
 
@@ -88,7 +99,66 @@ Notes:
 - Newton and Warp combine: Newton can handle collisions while custom Warp kernels run the aircraft dynamics.
 - Our dynamics are mostly forces we write ourselves (aerodynamics plus cable tension), so **pure Warp may be enough**. Add Newton only if we need what it offers beyond that, such as contacts or its ready-made solvers.
 
-### 5.4 Points to keep in mind from the papers
+### 5.4 DECISION (2026-11-30): NVIDIA Warp, with Newton as the extension path
+Written as a justification for the supervisor. Genesis was also considered (it was not in the table above).
+
+**1. What the simulator has to do**
+- **Batched on the GPU:** thousands of parallel rollouts, needed from the Fourier/QD search (M2.1) onward, and later for RL.
+- **Physics we write ourselves:** the SO(3) fixed-wing model (Franchi & Gabellieri) and the cable tension. There is little or no contact.
+- **Ground truth for learning:** RL exploits any model error, so every equation and the integration scheme must be under our control and verifiable.
+- **Compatible with the planned algorithm stack:** JAX/QDax for quality-diversity search, PyTorch for RL.
+
+**2. Why Warp**
+- Warp compiles our own equations into GPU kernels. Each part of the model specification (`SIM_MODEL_NOTES.md`) maps one-to-one onto a kernel, so the simulator is traceable equation by equation.
+- We choose the integration scheme ourselves (e.g. a geometric update on SO(3)) instead of inheriting an engine's.
+- It exchanges data with JAX and with PyTorch without copying.
+- It is maintained by NVIDIA and stable.
+
+**3. Why Newton as the extension, not a separate engine**
+- Newton is built on Warp, so our kernels carry over unchanged.
+- It already provides deformable cables (VBD solver) coupled to rigid bodies, if we ever need engine-grade cables.
+- Isaac Lab 3.0 uses Newton for its cable objects, so moving to Isaac Lab later stays possible.
+
+**4. Isaac Lab: kept open as the training framework, not chosen as the physics engine**
+- Isaac Lab is mainly a framework for running many RL environments in parallel. Zeng et al. (CoRL 2025) built multirotor cable-load transport in it, so it's a relevant base.
+- **As a physics engine (PhysX), it has the same problem as Genesis:** PhysX is built for contacts and articulated robots. The fixed-wing aerodynamics and non-stop constraints would be added on top as external forces, with an integrator we don't control. It's also a very heavy install.
+- **As a training framework, it stays an option:** it works with Warp kernels and PyTorch tensors, and it can use Newton as its physics backend. Our Warp/Newton simulator could later be wrapped as Isaac Lab environments without rewriting the physics.
+- **The decision is deferred to the RL phase.** It doesn't affect the simulator work now.
+
+**5. Why not Genesis**
+- Its main strengths are multiphysics (fluids, granular, soft bodies, cloth), built-in rendering, easy scene setup and non-NVIDIA hardware. None of these are needed here.
+- Our aerodynamics would sit outside the engine and be pushed in as external forces each step. The integration would be Genesis's own, which we can't control or verify.
+- It has no JAX bridge.
+- For cables, its claimed advantage over Newton could not be confirmed: no rope or cable example was found, while Newton has documented cable support.
+
+**6. Cable modelling plan**
+1. **Massless, tension-only spring-damper** (as in van Goor et al.): written ourselves in Warp, covers build stages 1–4.
+2. **Lumped-mass chain:** written ourselves in Warp, if cable sag or dynamics matter.
+3. **Engine-grade rope:** not needed for now. If it ever is, Newton's VBD cables.
+
+**7. Costs and risks**
+- **More of our own code:** integration, cables at levels 1–2, logging and visualisation. This is the price of control and verifiability.
+- **NVIDIA-only:** acceptable, because the available hardware and clusters are NVIDIA, and Isaac Lab is NVIDIA-only anyway. Warp also runs on the CPU for debugging.
+- **Newton is young**, with a changing API and experimental Isaac Sim integration. It's only needed at cable level 3, which is not planned for now.
+
+**8. Summary: which tool for which need**
+
+| If you want… | Tool | Nuance |
+| --- | --- | --- |
+| Multiple types of deformable materials | Genesis | Newton also has deformables (cloth, soft bodies, cables), so this isn't Genesis-only. Genesis is broader: it adds fluids, granular materials and smoke. |
+| Cross-vendor GPU support | Genesis | The clearest difference. Warp, Newton and Isaac are NVIDIA-only. |
+| Integrated rendering and sensors | Genesis | True, but Isaac Sim/Isaac Lab is the strongest here (photorealistic cameras, lidar, a mature sensor suite). Genesis is the lighter alternative. |
+| Broad multiphysics research | Genesis | Its core idea. |
+| Custom physics equations | Warp | Our case. |
+| Custom GPU numerical algorithms | Warp | Plus zero-copy exchange with JAX and PyTorch. |
+| Ready-made rigid-body and cable simulation | Newton | Rigid bodies, articulations and contacts (through MuJoCo Warp), and cables and deformables (through VBD), all built on Warp. |
+| Ready-made RL training infrastructure and a robotics ecosystem | Isaac Lab | |
+
+Our position in one sentence: our physics is custom equations, so Warp is the base; Newton adds ready-made cables and rigid bodies if we need them; Isaac Lab remains an option as the RL training framework.
+
+Sources checked (2026-11-30): [Newton README](https://raw.githubusercontent.com/newton-physics/newton/HEAD/README.md), [Announcing Newton](https://developer.nvidia.com/blog/announcing-newton-an-open-source-physics-engine-for-robotics-simulation/), [Newton coupled manipulation tutorial](https://docs.nvidia.com/learning/physical-ai/getting-started-with-newton/latest/newton-fundamentals/coupled-manipulation.html), [Isaac Lab Newton cable object](https://isaac-sim.github.io/IsaacLab/release/3.0.0/_modules/isaaclab_newton/assets/cable_object/cable_object.html), [Genesis README](https://raw.githubusercontent.com/Genesis-Embodied-AI/genesis-world/v0.4.7/README.md).
+
+### 5.5 Points to keep in mind from the papers
 - Franchi & Gabellieri use the **FLU** convention (robotics); aeronautics databases use **FRD**. The pitch and yaw moment signs flip (see their footnote below eq. 26).
 - Their inverse map is **pointwise quasi-steady**, not a trim in general. It is a trim only when the trajectory and rotational dynamics are steady.
 - They regularise near zero airspeed (∥v_a∥_ε). Their degenerate cases (zero airspeed, zero perpendicular force) are in Section III-B.
@@ -124,6 +194,17 @@ Notes:
 
 ## 7. Parked for later (noted, not decided)
 
+### 7.1 Simulator: parked points (come back one at a time)
+Raised while specifying Modules 1–3 of `SIM_MODEL_NOTES.md`. Items already recorded inside the notes are only pointed to here.
+- **Already in the notes:** damping double-count (resolved: D_ω ω dropped, damping kept in C_passive; to confirm with the professor, §1.3); D_ω sign typo in the paper (§1.3); control-surface effects on forces (§3.3); FRD→FLU sign conversion when importing Beard & McLain data (Module 1 and §2.2); sourcing all numbers; the fuller Beard & McLain force model; the global integrator upgrade and the Δt study.
+- **Who supplies T(t) and u(t) in the forward simulator.** Open-loop inputs will drift or go unstable; what does a Stage-1 validation run mean without a controller? Possibly trim inputs and initial conditions from the inverse map.
+- **The tether in the forward direction.** The paper gives the tension magnitude and puts the path on a sphere. Forward, a constant force toward the anchor does not hold the cable length; with a real cable model, tension becomes an output. This is where f_ext (and τ_ext for off-CoM attachment) will come from.
+- **Airframe choice:** conventional tail vs. X8 flying wing. It changes the shape of u and of B_eff, and must be consistent across all modules and data sources.
+- **The paper gives no numbers** for I_B, D_ω, C_passive or B_eff (all its numerics are translational). Its Codeberg repo has not been checked yet.
+- **τ_prop and τ_ext models** (both set to 0 for now, Module 2).
+
+### 7.2 Algorithms and search
+
 - **Two-tier evaluation for the search.** A cheap tier for every candidate (closed-form λ(t), q_i(t), inverse flight map; one array operation over candidates × time) and an expensive tier for survivors and elites only (full batched rollouts). Decision: build the full simulator first, learn its quirks, then derive the cheap tier from it.
 - **Algorithm stack: JAX on top, Warp underneath.**
   - Warp ↔ JAX: zero-copy array exchange (`wp.from_jax` / `wp.to_jax`, via DLPack). `warp.jax_experimental.jax_kernel` / `jax_callable` let Warp kernels be called inside jitted JAX code, with optional autodiff (`enable_backward`).
@@ -140,9 +221,80 @@ Notes:
 ## 8. Open questions
 
 - Why periodic? In the paper it follows from defining λ on S¹. Would non-periodic transitions between orbits help, e.g. when switching repertoire modes?
-- Which simulator (Isaac Lab/PhysX, Newton or pure Warp)? Batched GPU simulation is needed from M2.1 on; Simulink is mainly for quick single-trajectory checks.
+- ~~Which simulator (Isaac Lab/PhysX, Newton or pure Warp)?~~ Decided 2026-11-30: Warp, with Newton as the extension path (§5.4). Still open: whether Isaac Lab is used as the RL training framework.
 - Which aircraft parameters and limits to assume (airspeed, bank, thrust, stall angle of attack)? Franchi & Gabellieri Appendix III gives two UAV classes with nominal values.
 - Is Girardello's NLP code available to extend?
 - What does "online" mean: re-planning rate, and on-board or ground compute?
 - For M2.2: is there a sufficient condition like Proposition 1 for multi-harmonic λ, or only a numerical check?
 - If no µ (and A) gives a feasible static orbit, then van Goor's linear family itself is too restrictive for fixed-wings. That would be a finding in its own right.
+
+---
+
+## 9. Implementation details (decided 2026-11-30)
+
+Practical setup, written so an agent on the Ubuntu side (without the Windows chat history) can pick it up. The simulator model itself is specified in `codes/memory/SIM_MODEL_NOTES.md` (the reference for implementation and debugging).
+
+### 9.1 Operating system: Ubuntu
+- Development moves to **Ubuntu** (the machine dual-boots Windows and Ubuntu).
+- Why: the later tooling is Linux-first (RL libraries, JAX with GPU, Isaac Lab, Docker), and university GPU clusters run Linux, so code moves there without surprises.
+- Venvs built on Windows cannot be used on Ubuntu; everything is installed fresh on the Ubuntu side.
+
+### 9.2 Disk layout: everything on D:
+- Windows and Ubuntu both live on the C: disk, and the Ubuntu partition has little free space.
+- So the **project, all venvs and the uv cache live on D:** (the shared NTFS drive, mounted in Ubuntu). Mount path on Ubuntu: _to fill in_.
+- Another project already has a working Linux venv on D:, so the mount supports venvs (executables, symlinks).
+
+### 9.3 Python environments: uv, with the cache on D:
+- All venvs are created with **uv**.
+- How it avoids duplicates: uv downloads and unpacks each package version once into a central cache, then **hardlinks** those files into every venv that needs the same version. Five venvs with the same torch cost about one torch on disk, and each venv stays independent.
+- **Rule:** hardlinks only work within one filesystem, so the uv cache must sit on D: next to the venvs. Set `UV_CACHE_DIR` to a folder on D: (e.g. in `~/.bashrc`). If hardlinking fails, uv silently falls back to copying: nothing breaks, only the space saving is lost.
+- Only identical versions are shared. If two frameworks pin different torch versions (e.g. Isaac Lab vs. the RL/Newton venv), two copies are a real need, not waste.
+- **The other project's existing venv** (on D:, built with pip, not uv) is not in the uv cache, so nothing can be linked to it. When this project first needs torch: `pip freeze > requirements.txt` in the old venv, rebuild it with uv from that list, delete the old venv. From then on both projects share torch from the uv cache. (Pointing one venv at another's site-packages is possible but fragile; not used.)
+
+### 9.4 What goes in which venv
+- **Simulator venv (now):** `warp-lang`, `numpy`, `matplotlib`. Small (a few hundred MB). `newton` and `rerun-sdk` (for visualisation, §9.8) are **not installed initially**; they are added when visualisation is actually needed.
+- **CUDA toolkit:** not installed separately. Warp ships its own runtime and the torch wheels bundle their own CUDA libraries; only the **NVIDIA driver** is needed.
+- **PyTorch:** not needed for the simulator itself, but needed once RL starts, whatever framework is chosen (policies are torch; Isaac Lab is torch throughout). Warp ↔ torch exchange is zero-copy (`wp.to_torch` / `wp.from_torch`).
+- **Isaac Lab, if chosen:** its **own venv**. It pins exact Python, torch and Isaac Sim versions and is very large (tens of GB); mixing it into the simulator venv invites version conflicts.
+- **Newton, if chosen:** a lighter pip install with Warp as a dependency; can join the simulator venv or get its own.
+- **JAX (§7), if used:** versions to check when it comes up.
+
+### 9.5 Python version
+- Create the simulator venv with the **Python version required by the current Isaac Sim / Isaac Lab release**, so Isaac Lab stays possible without rebuilding. Believed to be 3.11 for the latest Isaac Sim: **verify on the Isaac Lab installation page before creating the venv.** Newton and Warp accept recent Python versions, so they fit too.
+
+### 9.6 Framework choice stays open; code is written to survive it
+- The simulator is **Warp, with Newton as the extension path** (decided 2026-11-30, §5.4). Whether Isaac Lab is used as the RL training framework is still open (deferred to the RL phase).
+- The dynamics modules in `SIM_MODEL_NOTES.md` are written as **Warp kernels**, which carry over to all three:
+  - plain Warp: the kernels are the simulator;
+  - Newton: built on Warp, our aircraft kernels plug in alongside it (the "Newton + Warp" combination in §5.3);
+  - Isaac Lab: uses Warp internally and passes torch GPU tensors, so our kernels can run inside its environment step without copies.
+
+### 9.7 Setup checklist (Ubuntu)
+1. Check the NVIDIA driver: `nvidia-smi`.
+2. Find the D: mount path and fill it in above (§9.2).
+3. Install uv; set `UV_CACHE_DIR` to a folder on D: in `~/.bashrc`.
+4. Look up the Python version Isaac Lab currently requires (§9.5).
+5. Create the venv on D: with uv and that Python version; install `warp-lang numpy matplotlib`.
+6. Verify: `python -c "import warp as wp; wp.init()"` should list the CUDA GPU.
+
+### 9.8 Visualisation (discussed 2026-11-30)
+Two kinds, both needed:
+1. **Time plots of the states** (airspeed, α, β, attitude, thrust, cable tension): the main debugging and validation tool, e.g. our bank angle against the analytic value in the paper's spherical-parallel example.
+2. **3D replay of the flight** (aircraft poses, cables, load, trajectory trails): catches sign errors at a glance and is useful for showing results.
+
+**Tool: Newton's viewer with the Rerun back end**, plus matplotlib for static figures (reports).
+- Newton's viewers share one interface with several back ends: `ViewerGL` (OpenGL window), `ViewerRerun` (Rerun, with a scrubbable timeline), `ViewerViser` (in a web browser), `ViewerUSD` (USD export, e.g. for Blender), `ViewerFile`, `ViewerRTX` (ray-traced), `ViewerNull` (draws nothing; to turn visualisation off). Visualisation code is written once; the back end can be switched.
+- It has general drawing functions that **do not need a Newton model** and take Warp arrays directly, so our own Warp states can be drawn:
+  - `log_mesh` + `log_instances`: register an aircraft shape once, then draw it at many poses from an array of `wp.transform` (one call for the whole batch; `log_mesh` must come first);
+  - `log_lines`: cables, body axes (c, s, n), velocity or force arrows;
+  - `log_points`: the load, trajectory trails;
+  - `log_scalar`: numbers over time (α, airspeed, tension), shown as plots next to the 3D view in Rerun;
+  - `begin_frame(time)` / `end_frame()` around each frame; in Rerun, `begin_frame(time)` sets the timeline.
+- `wp.transform` uses a quaternion for orientation; our state uses R, so convert with Warp's built-in matrix-to-quaternion function.
+- A simple aircraft shape (a box, or lines for the body axes c, s, n) is enough at first; a proper mesh later.
+
+**Setup:** visualise from recorded data, not inside the batched run. The simulator runs thousands of environments on the GPU and stores the states of a few selected ones; those are replayed afterwards. Rendering then never slows the simulation, and the simulator code stays clean.
+
+**Caveat:** these method signatures were read from the Rerun back end's source on Newton's main branch (2026-11-30); the official docs list only the classes, and the shared base class was not fully checked. Newton's API is still changing, so confirm them against the installed version. `newton` and `rerun-sdk` are added to the simulator venv only when visualisation is actually needed, not at initial setup (§9.4).
+
+Sources: [Newton viewer API (stable)](https://newton-physics.github.io/newton/stable/api/newton_viewer.html), [viewer_rerun.py source (main branch)](https://github.com/newton-physics/newton/blob/main/newton/_src/viewer/viewer_rerun.py).
