@@ -202,6 +202,15 @@ Raised while specifying Modules 1–3 of `SIM_MODEL_NOTES.md`. Items already rec
 - **Airframe choice:** conventional tail vs. X8 flying wing. It changes the shape of u and of B_eff, and must be consistent across all modules and data sources.
 - **The paper gives no numbers** for I_B, D_ω, C_passive or B_eff (all its numerics are translational). Its Codeberg repo has not been checked yet.
 - **τ_prop and τ_ext models** (both set to 0 for now, Module 2).
+- **ε floor in the rate terms of C_passive** (`SIM_MODEL_NOTES.md` §1.2.2). C_ℓp (b/2V_a) p, C_mq (c̄/2V_a) q, etc. divide by V_a, but the ε floor is only applied to the dynamic pressure. q̃·(b/2V_a) stays finite, but the notes must state which V_a (floored or not) goes into that denominator, or it gives NaN as V_a → 0. (Raised 2026-11-30.)
+- **Scaling and a GPU memory budget in the code.** The simulator must run unchanged from the local GTX 1650 (4 GiB) to cluster GPUs (multi-GPU/multi-node still to discuss). The memory budget must be **computed in the code**, not estimated by hand: bytes per environment for state arrays plus recording buffers (history of selected envs, decimated steps, on-GPU summaries), checked against `wp.get_device(device).total_memory` / `.free_memory` before allocating. N and the recording settings are then chosen from it. Habits from line one: device and N as parameters, state stays on the GPU, no per-step GPU→CPU copies (they force a sync), record on the GPU and copy once. (Raised 2026-11-30.)
+- **Launch overhead vs. GPU work.** Measured 2026-11-30 on the laptop (GTX 1650, Warp 1.19, CPU governor in performance mode), with a trivial explicit-Euler step kernel over N vec3 states, 1000 launches:
+  - Queuing one `wp.launch` from Python: **~23 µs**, independent of N (it was ~100–130 µs in power-saving mode).
+  - GPU time per step: under 23 µs up to N ≈ 5·10⁴, ~29 µs at 10⁵, ~280 µs at 10⁶, ~2.8 ms at 10⁷. It is **memory-bandwidth-bound**: ~48 B read+written per thread per step, ~170 GB/s achieved (the 1650's peak is 192 GB/s).
+  - So below N ≈ 10⁵ (for this trivial kernel) the run is **launch-bound**: the GPU waits for Python. Real kernels (Modules 1–3) do more work per thread, so the crossover moves to smaller N. Our batch sizes may sit near it.
+  - **These numbers are hardware-specific.** The cluster's CPU (launch overhead) and GPU (bandwidth, number of SMs) will move the crossover. Re-measure there and tune for the big hardware (batch size per GPU, the options below).
+  - Options, decided once the real kernels exist: (1) **CUDA graph capture**, which removes most per-launch overhead (per-step values like k must then live in a GPU array); (2) **one fused kernel per step** for Modules 1–3, which also keeps intermediates in registers instead of global memory; (3) **several substeps per launch** (a loop inside the kernel). Architecture for (2)–(3): each module's physics is a `@wp.func` (an inlined device function, traceable to the notes), and kernels are thin wrappers that call them, so fusing or substepping never duplicates physics code.
+- **Parameter set adoption** (`SIM_MODEL_NOTES.md` Part C, C.3 and the C.4 issues). The repo Aerosonde set is the working candidate. The model is developed first, and the parameters are decided later. (Parked 2026-11-30.)
 
 ### 7.2 Algorithms and search
 
@@ -241,8 +250,13 @@ Practical setup, written so an agent on the Ubuntu side (without the Windows cha
 
 ### 9.2 Disk layout: everything on D:
 - Windows and Ubuntu both live on the C: disk, and the Ubuntu partition has little free space.
-- So the **project, all venvs and the uv cache live on D:** (the shared NTFS drive, mounted in Ubuntu). Mount path on Ubuntu: _to fill in_.
+- So the **project, all venvs and the uv cache live on D:** (the shared NTFS drive, mounted in Ubuntu). Mount path on Ubuntu: **`/media/hisham/New Volume`** (`/dev/sda1`, ntfs3). Project root: `/media/hisham/New Volume/Masters/erasmus/FixedWingsCoopTransport_simulator`.
 - Another project already has a working Linux venv on D:, so the mount supports venvs (executables, symlinks).
+- **The home partition is very tight.** Even a few GB of temporary files there can break the OS. Anything that grows (caches, datasets, logs, checkpoints) goes on D:. Caches redirected so far (set in `~/.bashrc`, 2026-11-30):
+  - `UV_CACHE_DIR="/media/hisham/New Volume/uv-cache"`: uv package cache.
+  - `WARP_CACHE_PATH="/media/hisham/New Volume/warp-cache"`: Warp's compiled kernels. They would otherwise go to `~/.cache/warp`, and old versions are never deleted automatically. Clear with `wp.clear_kernel_cache()` or by deleting the folder.
+  - `CUDA_CACHE_PATH="/media/hisham/New Volume/cuda-cache"`: the NVIDIA driver's JIT cache, which would otherwise go to `~/.nv`.
+  - Check again whenever a new tool is added (pip, torch, JAX, Isaac Sim and Rerun all have their own caches in home).
 
 ### 9.3 Python environments: uv, with the cache on D:
 - All venvs are created with **uv**.
@@ -260,7 +274,13 @@ Practical setup, written so an agent on the Ubuntu side (without the Windows cha
 - **JAX (§7), if used:** versions to check when it comes up.
 
 ### 9.5 Python version
-- Create the simulator venv with the **Python version required by the current Isaac Sim / Isaac Lab release**, so Isaac Lab stays possible without rebuilding. Believed to be 3.11 for the latest Isaac Sim: **verify on the Isaac Lab installation page before creating the venv.** Newton and Warp accept recent Python versions, so they fit too.
+- Create the simulator venv with the **Python version required by the current Isaac Sim / Isaac Lab release**, so Isaac Lab stays possible without rebuilding. Newton and Warp accept recent Python versions, so they fit too.
+- **Verified 2026-11-30: Python 3.12** (Isaac Lab 3.0 on Isaac Sim 6.2; Isaac Sim 5.1 and older are unsupported). The earlier belief of 3.11 was wrong. Source: [Isaac Lab installation](https://isaac-sim.github.io/IsaacLab/main/source/isaaclab/installation.html).
+
+### 9.5.1 Current setup (done 2026-11-30)
+- uv 0.13.10 in `~/.local/bin`.
+- Simulator venv: `.venv` in the project root, system CPython 3.12.3, with `warp-lang 1.19.0`, `numpy`, `matplotlib`. Hardlinks from the uv cache verified on NTFS.
+- Warp sees `cuda:0` = GeForce GTX 1650 (4 GiB, sm_75), driver 580 (CUDA 13.0). Fine for learning and small batches; large batched runs need the university cluster.
 
 ### 9.6 Framework choice stays open; code is written to survive it
 - The simulator is **Warp, with Newton as the extension path** (decided 2026-11-30, §5.4). Whether Isaac Lab is used as the RL training framework is still open (deferred to the RL phase).
