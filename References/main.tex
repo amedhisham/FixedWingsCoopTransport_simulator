@@ -1,0 +1,47 @@
+\documentclass{article}
+\usepackage{graphicx} % Required for inserting images
+
+\title{Thesis paper 3 implementation}
+\author{Ahmed Hisham Abdelghaffar Aboulenien}
+\date{March 2026}
+
+\begin{document}
+
+\maketitle
+
+\section{Cable forces calculation}
+1.Payload Attachment Points:
+\\
+\\
+Payload Hook Position: $$p_{H_i}(t) = p_L(t) + R_L(t) {}^B b_i$$ \\
+Payload Hook Velocity:
+$$\dot{p}_{H_i}(t) = \dot{p}_L(t) + R_L(t) S(\omega_L(t)) {}^B b_i$$
+2. Cable Geometry
+\\
+\\
+Cable Vector: $$\vec{v}_i(t) = p_{R_i}(t) - p_{H_i}(t-1)$$
+Current Length: $$l_i(t) = \|\vec{v}_i(t)\|$$
+Direction (Unit Vector): $$q_i(t) = \frac{\vec{v}_i(t)}{l_i(t)}$$
+\\
+3. Spring-Damper Physics
+\\
+\\
+Cable Stretch:
+$$\Delta l_i(t) = l_i(t) - L_{0,i}$$
+Stretch Velocity:
+$$\dot{l}_i(t) = (\dot{p}_{R_i}(t) - \dot{p}_{H_i}(t)) \cdot q_i(t)$$
+Raw Tension:
+$$T_{raw} = K_c \Delta l_i(t) + C_c \dot{l}_i(t)$$
+$$\|f_i\| = \max(0, T_{raw})$$
+4. The Final Force Vector
+
+$$f_i(t) = \|f_i\| q_i(t)$$
+
+\section{Orthogonal force derivation}
+
+$$q_i = \frac{f_i}{T_i}$$ $$\dot{q}_i = \frac{\dot{f}_i T_i - f_i \dot{T}_i}{T_i^2}$$  $$T_i = \sqrt{f_i^\top f_i}$$ $$\dot{T}_i = \frac{1}{2\sqrt{f_i^\top f_i}} (2 f_i^\top \dot{f}_i) = \frac{f_i^\top \dot{f}_i}{T_i}$$ $$\dot{T}_i = q_i^\top \dot{f}_i$$(Physical meaning: The rate of change of tension is purely the projection of the force derivative along the cable direction) $$\dot{q}_i = \frac{\dot{f}_i T_i - f_i (q_i^\top \dot{f}_i)}{T_i^2}$$ Split the fraction and pull out $\frac{1}{T_i}$:$$\dot{q}_i = \frac{1}{T_i} \left( \dot{f}_i - \frac{f_i}{T_i} q_i^\top \dot{f}_i \right)$$ $$\dot{q}_i = \frac{1}{T_i} \left( \dot{f}_i - q_i q_i^\top \dot{f}_i \right)$$ $$\dot{q}_i = \frac{1}{T_i} (I_3 - q_i q_i^\top) \dot{f}_i$$
+\\
+Alternatively: 
+
+$$\dot{f}_i = \dot{T}_i q_i + T_i \dot{q}_i$$ Multiply by $q_i^\top$: $$q_i^\top \dot{f}_i = q_i^\top (\dot{T}_i q_i) + q_i^\top (T_i \dot{q}_i)$$$$q_i^\top \dot{f}_i = \dot{T}_i (q_i^\top q_i) + T_i (q_i^\top \dot{q}_i)$$ $$q_i^\top \dot{f}_i = \dot{T}_i (1) + T_i (0)$$ $$\dot{T}_i = q_i^\top \dot{f}_i$$ $$\dot{f}_i = (q_i^\top \dot{f}_i) q_i + T_i \dot{q}_i$$ $$T_i \dot{q}_i = \dot{f}_i - (q_i^\top \dot{f}_i) q_i$$  $(q_i^\top \dot{f}_i)$ is just a scalar number $$T_i \dot{q}_i = \dot{f}_i - q_i (q_i^\top \dot{f}_i)$$$$T_i \dot{q}_i = (I_3 - q_i q_i^\top) \dot{f}_i$$ $$\dot{q}_i = \frac{1}{T_i} (I_3 - q_i q_i^\top) \dot{f}_i$$
+\end{document}

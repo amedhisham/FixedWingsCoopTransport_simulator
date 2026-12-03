@@ -1,0 +1,254 @@
+\documentclass[10pt]{article}
+\usepackage[a4paper,margin=2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,array}
+\usepackage[most]{tcolorbox}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+\usepackage{enumitem}
+\setlist{nosep,leftmargin=*}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+
+\newtcolorbox{questions}{colback=blue!4,colframe=blue!40!black,boxrule=0.5pt,
+  arc=2pt,left=6pt,right=6pt,top=4pt,bottom=4pt,title=Questions,fonttitle=\bfseries\small}
+
+\title{\vspace{-1.5cm}Fixed-wing simulator: progress and questions}
+\date{3 December 2026}
+\author{}
+
+\begin{document}
+\maketitle
+\vspace{-1.2cm}
+
+% ------------------------------------------------------------------
+\section{Status}
+
+\subsection{What is built}
+Single-aircraft dynamics (aerodynamic torque, rotational dynamics and attitude, translational dynamics and
+aerodynamic force) run as one GPU kernel per time step, batched as $N$ environments $\times$ $n$ aircraft.
+With aerodynamics off ($\rho = 0$) the results match exact solutions (free fall, constant thrust, spins about a
+principal axis; $\|R^\top R - I\| \le 5\cdot10^{-7}$). With aerodynamics on, nothing is validated yet.
+
+\begin{center}\small
+\begin{tabular}{lll}
+\toprule
+Block & Franchi \& Gabellieri & Beard \& McLain (B\&M) \\
+\midrule
+Kinematics, dynamics & eqs.~1--3 & -- \\
+Air data, $\alpha$, $\beta$ & eqs.~4--6, 8, 9 & -- \\
+Thrust, force sum & eqs.~11, 13 & -- \\
+Aerodynamic torque & eq.~12 (without $D_\omega$), eq.~27 & eqs.~4.5, 4.15--4.16 \\
+Aerodynamic force & -- & eqs.~4.9--4.11, 4.18--4.19 \\
+Parameters & -- & Aerosonde, mavsim code \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{FRD $\to$ FLU}
+B\&M is written in FRD body axes, the paper in FLU. The book's equations are evaluated unchanged, with the
+printed coefficients, between two sign changes:
+\begin{equation*}
+T = \operatorname{diag}(1,-1,-1), \qquad
+\omega_{\mathrm{FRD}} = T\omega, \qquad
+\tau_{\mathrm{aero}} = T\, m_{\mathrm{FRD}}, \qquad
+F_{\mathrm{aero}} = T f_{\mathrm{FRD}}.
+\end{equation*}
+$\alpha$, $\beta$ and the deflections keep B\&M's physical definitions and do not change sign. This is
+equivalent to flipping a coefficient whenever exactly one of (its axis, its variable) flips. The inertia
+product changes sign: B\&M's entry $-J_{xz} = -0.1204$ becomes $+0.1204$ in FLU.
+
+\subsection{Aerodynamic moment coefficients}
+B\&M's moment model (eqs.~4.5, 4.15--4.16), evaluated in FRD with the printed coefficients:
+\begin{align*}
+C_\ell &= C_{\ell_0} + C_{\ell_\beta}\beta + C_{\ell_p}\frac{b}{2V_a}p + C_{\ell_r}\frac{b}{2V_a}r
+  + C_{\ell_{\delta_a}}\delta_a + C_{\ell_{\delta_r}}\delta_r,\\
+C_m &= C_{m_0} + C_{m_\alpha}\alpha + C_{m_q}\frac{\bar c}{2V_a}q + C_{m_{\delta_e}}\delta_e,\\
+C_n &= C_{n_0} + C_{n_\beta}\beta + C_{n_p}\frac{b}{2V_a}p + C_{n_r}\frac{b}{2V_a}r
+  + C_{n_{\delta_a}}\delta_a + C_{n_{\delta_r}}\delta_r .
+\end{align*}
+The control terms ($\delta_a, \delta_e, \delta_r$) form $B_{\mathrm{eff}}u$ and the rest $C_{\mathrm{passive}}$
+(paper eq.~27).
+
+\subsection{Rate damping: $D_\omega$ dropped}
+\begin{equation*}
+\tau_{\mathrm{aero}} = \bar q S \begin{pmatrix} b\,C_\ell \\ \bar c\,C_m \\ b\,C_n \end{pmatrix}
++ D_\omega \omega \quad \text{(eq.~12)}
+\end{equation*}
+B\&M's coefficients already contain the rate damping ($C_{\ell_p}, C_{m_q}, C_{n_r}$), so the $D_\omega\omega$ term
+is dropped to avoid counting it twice.\footnote{The paper states $D_\omega \preceq 0$ in Sec.~II and
+$D_\omega \succeq 0$ in the parameter list of Sec.~III.}
+
+\subsection{Aerodynamic force: B\&M's full model}
+With $C_L(\alpha)$ the stall-blended lift (B\&M eqs.~4.9--4.10) and
+$C_D(\alpha) = C_{D_p} + (C_{L_0} + C_{L_\alpha}\alpha)^2/(\pi e \mathrm{AR})$ (eq.~4.11):
+\begin{align*}
+C_X(\alpha) &= -C_D(\alpha)\cos\alpha + C_L(\alpha)\sin\alpha, &
+C_Z(\alpha) &= -C_D(\alpha)\sin\alpha - C_L(\alpha)\cos\alpha \qquad \text{(4.19)}
+\end{align*}
+(and likewise $C_{X_q}, C_{X_{\delta_e}}, C_{Z_q}, C_{Z_{\delta_e}}$ from the $q$ and $\delta_e$ coefficients),
+\begin{equation*}
+f_{\mathrm{FRD}} = \bar q S
+\begin{pmatrix}
+C_X + C_{X_q}\frac{\bar c}{2V_a} q + C_{X_{\delta_e}}\delta_e \\[2pt]
+C_{Y_0} + C_{Y_\beta}\beta + C_{Y_p}\frac{b}{2V_a}p + C_{Y_r}\frac{b}{2V_a}r + C_{Y_{\delta_a}}\delta_a + C_{Y_{\delta_r}}\delta_r \\[2pt]
+C_Z + C_{Z_q}\frac{\bar c}{2V_a} q + C_{Z_{\delta_e}}\delta_e
+\end{pmatrix}
+\qquad \text{(4.18, aerodynamic part)}
+\end{equation*}
+Why this model: it includes stall, pitch-rate and control-surface terms and does not assume $\beta = 0$; a
+linear polar never stalls, which an RL policy would exploit by flying at very large $\alpha$; and coefficients
+and force directions come from one source.
+
+\subsection{Parameters and airframe}
+Aerosonde values from the book's mavsim code ($m = 11$\,kg, $b = 2.90$\,m, $S = 0.55$\,m$^2$); the paper's
+Sec.~V aircraft is 2\,kg with $S = 0.25$\,m$^2$. The airframe decides which trajectories are feasible, so the
+same trajectories could be checked on several airframes. All aircraft parameters live in one dictionary, so
+switching airframe is a single swap.
+
+\subsection{Left out}
+Propeller reaction torque ($\tau_{\mathrm{prop}} = 0$), propwash over wing and tail, and any propeller or motor
+model: thrust $T$ is a direct, clamped input.
+
+\subsection{Discretisation}
+The attitude follows the kinematics (paper eq.~1)
+\begin{equation*}
+\dot R = R\,[\omega^B]_\times .
+\end{equation*}
+\textbf{Plain integration leaves $SO(3)$.} Explicit Euler gives
+$R_{k+1} = R_k + \Delta t\,R_k[\omega_k]_\times = R_k\,(I + \Delta t[\omega_k]_\times)$, which is not a rotation:
+\begin{equation*}
+(I + \Delta t[\omega_k]_\times)^\top (I + \Delta t[\omega_k]_\times) = I - \Delta t^2 [\omega_k]_\times^2 \neq I,
+\end{equation*}
+so $R$ drifts off $SO(3)$ a little every step and the error accumulates.
+
+\textbf{Apply a rotation to a rotation instead.} Hold $\omega = \omega_k$ constant over the step. Then
+$\dot R = R\,[\omega_k]_\times$ is a linear ODE with a constant matrix, solved exactly by
+\begin{equation*}
+R(t + \Delta t) = R(t)\,\exp\!\big(\Delta t\,[\omega_k]_\times\big),
+\end{equation*}
+i.e.\ a rotation by $\theta = \Delta t\|\omega_k\|$ about $\omega_k$. A product of rotations is a rotation.
+
+\textbf{Rodrigues' formula.} With $\Omega = \Delta t[\omega_k]_\times$ and $\theta = \Delta t\|\omega_k\|$:
+\begin{equation*}
+\exp(\Omega) = I + \frac{\sin\theta}{\theta}\,\Omega + \frac{1-\cos\theta}{\theta^2}\,\Omega^2 .
+\end{equation*}
+Both coefficients are $0/0$ at $\theta = 0$ (no rotation, a common case in straight flight). For
+$\theta < 10^{-2}$ we use their Taylor expansions instead:
+\begin{equation*}
+\frac{\sin\theta}{\theta} \approx 1 - \frac{\theta^2}{6} + \frac{\theta^4}{120}, \qquad
+\frac{1-\cos\theta}{\theta^2} \approx \frac12 - \frac{\theta^2}{24} + \frac{\theta^4}{720}.
+\end{equation*}
+In addition, $1-\cos\theta$ is computed as $2\sin^2(\theta/2)$ to avoid cancellation, and Gram--Schmidt on the
+columns removes accumulated round-off.
+
+\textbf{The other states} use explicit Euler, all from the state at step $k$:
+\begin{equation*}
+v_{k+1} = v_k + \Delta t\,\dot v_k, \qquad p_{k+1} = p_k + \Delta t\,v_k, \qquad
+\omega_{k+1} = \omega_k + \Delta t\,\dot\omega_k .
+\end{equation*}
+Every update holds the rates constant over the step, so the scheme is first order.
+
+\textbf{Finding: explicit Euler drifts over long horizons.} Attitude error of torque-free tumbling,
+$\Delta t = 0.01$\,s, against an RK4 reference:
+\begin{center}\small
+\begin{tabular}{lcccc}
+\toprule
+$\|\omega_0\|$ & 1\,s & 10\,s & 30\,s & 60\,s \\
+\midrule
+0.5 rad/s ($29^\circ$/s) & $0.03^\circ$ & $0.22^\circ$ & $1.4^\circ$ & $5.4^\circ$ \\
+1.0 rad/s ($57^\circ$/s) & $0.10^\circ$ & $1.3^\circ$ & $11^\circ$ & $43^\circ$ \\
+1.4 rad/s ($79^\circ$/s) & $0.19^\circ$ & $3.4^\circ$ & $28^\circ$ & $112^\circ$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+Euler holds $\dot\omega$ constant over a step; when tumbling, $\dot\omega$ depends on $\omega$ and the errors
+compound. Torque-free tumbling is the worst case (aerodynamic damping reduces sustained rates), but orbits and
+RL episodes easily last a minute. With $\Delta t = 0.001$\,s every error is $10\times$ smaller (first order), at
+$10\times$ the cost; the 1.4\,rad/s case still drifts $11^\circ$ in 60\,s. Options: smaller $\Delta t$,
+RK4.
+
+% ------------------------------------------------------------------
+\section{Tooling}
+\begin{itemize}
+\item \textbf{Warp} as the base: our own equations and integrator, compiled to GPU kernels.
+\item \textbf{Newton} as the extension: built on Warp, adds cables and rigid bodies; our kernels carry over.
+\end{itemize}
+
+\begin{center}\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{5.4cm}l>{\raggedright\arraybackslash}p{8.4cm}}
+\toprule
+Use case & Tool & Notes \\
+\midrule
+Custom physics equations & Warp & Our case. \\
+Custom GPU numerical algorithms & Warp & Plus zero-copy exchange with JAX and PyTorch. \\
+Ready-made rigid bodies and cables & Newton & Rigid bodies, articulations, contacts (MuJoCo Warp); cables and
+  deformables (VBD); all built on Warp. \\
+Many deformable materials & Genesis & Newton also has cloth, soft bodies and cables; Genesis adds fluids,
+  granular materials and smoke. \\
+Cross-vendor GPU support & Genesis & The clearest difference: Warp, Newton and Isaac are NVIDIA-only. \\
+Integrated rendering and sensors & Genesis & Isaac Sim / Isaac Lab is the strongest here; Genesis is the
+  lighter alternative. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{Genesis, PhysX:} our aerodynamics would be external forces under an integrator we don't control.
+\item \textbf{Isaac Lab:} kept open as the RL training framework.
+\end{itemize}
+
+\begin{questions}
+\begin{enumerate}
+\item Should we use Newton for rendering and collisions?
+\item Does the university cluster have NVIDIA GPUs?
+\end{enumerate}
+\end{questions}
+
+% ------------------------------------------------------------------
+\section{Going forward}
+
+\subsection{Validation}
+\begin{itemize}
+\item \textbf{Glide test:} no thrust, no deflections; expect a steady, gently sinking glide.
+\item \textbf{Banking, stalling, increase/decrease altitude tests:} Qualitative assessments of general behavior.
+\item \textbf{Compare to book sim:} compare with the book's own simulator (mavsim), same inputs and initial conditions.
+\end{itemize}
+
+\subsection{Tether model}
+\begin{itemize}
+\item \textbf{Spring-damper:} massless, tension only (as in van Goor et al.).
+\item \textbf{Lumped-mass chain:} if sag or cable dynamics matter.
+\item \textbf{Engine-grade cable:} Newton's VBD cables.
+\end{itemize}
+
+\subsection{Coupling scheme}
+The reference trajectory (generated from desired forces) determines the control actions, and the control actions determine the carriers'
+positions and velocities.
+\begin{center}
+\includegraphics[page=1,trim=98 577 95 38,clip,width=0.85\linewidth]{girardello_p4.pdf}\\[2pt]
+{\small Control scheme, from Girardello et al., Fig.~2.}
+\end{center}
+From Girardello et al.\ (equation numbers as in the paper):
+\begin{align}
+p_{R_i}(t) &= p_L(t) + R_L(t)\,{}^{B}b_i + L_i\, q_i(t), \tag{1}\\
+\dot p_{R_i}(t) &= \dot p_L(t) + \dot R_L(t)\,{}^{B}b_i + L_i\, \dot q_i(t), \tag{2}\\
+f_i(t) &= T_i(t)\, q_i(t), \tag{4}\\
+m_L \ddot p_L(t) &= -m_L g e_3 + \sum_{i=1}^{n} f_i(t), \tag{5}\\
+J_L \dot\omega_L(t) &= -\omega_L(t)\times J_L\omega_L(t) + \sum_{i=1}^{n} S({}^{B}b_i)\, R_L(t)^\top f_i(t), \tag{6}\\
+\dot p_{R_i}(t) &= v_{L_i}(t) + L_i\,\frac{1}{T_i(t)}\,\dot f_i^{\perp}(t), \tag{17}\\
+v_{L_i}(t) &= \dot p_L(t) + \dot R_L(t)\,{}^{B}b_i, \notag\\
+\dot f_i^{\perp}(t) &= \Pi_i(t)\,\dot f_i(t) \in \mathbb{R}^3, \notag\\
+\Pi_i(t) &= I_3 - q_i(t)\,q_i^\top(t) \in \mathbb{R}^{3\times3}. \tag{18}
+\end{align}
+Carrier translational dynamics (Franchi \& Gabellieri eq.~2), with the cable force on the carrier
+$f_{\mathrm{ext},i} = -f_i$:
+\begin{equation*}
+m_i\,\ddot p_{R_i}(t) = -m_i g e_3 + R_i(t)\big(F^B_{\mathrm{prop},i} + F^B_{\mathrm{aero},i}\big) - f_i(t).
+\end{equation*}
+Order within one time step: I'm not sure what should be calculated from 
+which variables at what time step. Is it forces first with old load state
+or load state first with old forces, and how do the tether dynamics fit in.
+
+
+\end{document}

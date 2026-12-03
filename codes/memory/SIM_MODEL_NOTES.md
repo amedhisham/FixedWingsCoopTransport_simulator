@@ -59,7 +59,7 @@ trigger in normal flight.
 **Constants:** ρ = 1.2682 kg/m³ (Aerosonde sets; paper Sec. V uses ISA 1.225). ε = 1.0 m/s, **placeholder**: the
 paper gives no value; must be far below the stall speed of the chosen airframe (`PROJECT_PLAN.md` §7.1).
 
-**Sign conventions of α and β vs. B&M (derived 2026-12-01, to check together):** B&M define α = atan(w_r/u_r) and
+**Sign conventions of α and β vs. B&M (derived 2026-12-01, accepted):** B&M define α = atan(w_r/u_r) and
 β = arcsin(v_r/V_a) with FRD body components (u_r forward, v_r right, w_r down). In FLU, v_r = −V_a (e_a·s) and
 w_r = −V_a (e_a·n), which gives exactly eqs. 8 and 9. So **α and β mean the same in the paper and in B&M**
 (positive α = nose above the airflow; positive β = moving to the right). They are defined by formula from the flow,
@@ -259,6 +259,13 @@ flip sign; C_ℓ is unchanged. Deflection sign conventions: checked, physical de
 ---
 
 ### 1.3b FRD → FLU conversion of the moment model (agreed 2026-12-02)
+
+**Preferred framing (professor, 2026-12-03): a rigid-body transformation between the two body frames.**
+T = diag(1, −1, −1) = R_x(π), the rotation by π about the shared x-axis (proper, det T = +1, T = Tᵀ = T⁻¹). So
+every vector and pseudo-vector transforms the same way: v_FRD = T v_FLU for velocity, force, ω and τ; tensors as
+I_FRD = T I_FLU Tᵀ, which flips exactly the entries with one y or z index (I_xz, I_xy) and gives the +0.1204 of
+§2.2 directly. The code (the sandwich below) is unchanged; the coefficient-flip rule below is the same thing seen
+term by term.
 
 **Control-surface sign definitions (B&M §4.2.1, read from the book):** positive deflection by the right-hand rule
 about the hinge axis in FRD: elevator (hinge along body y, right) positive = **trailing edge down**; rudder (hinge
@@ -519,6 +526,30 @@ checks unchanged. Wiring Module 2 in broke nothing.
   | ≈ 1.4 rad/s | 0.19° | 1.0° | **3.4°** | +1.8 % | 0.9 % |
   | ≈ 3.7 rad/s | 0.85° | **21°** | **89°** | **+19 %** | 6.9 % |
 
+  **Extended (2026-12-03), realistic rates and long horizons.** float64 numpy dry run of the same scheme (Euler +
+  Lie–Euler), ω₀ along (1, 0.5, −0.8), against RK4 (Δt = 10⁻⁴ up to 10 s, 10⁻³ to 60 s; the 1.4 rad/s row
+  reproduces the Warp results above). Script: scratchpad `euler_rates60.py` (not in the repo). Attitude error:
+
+  | ‖ω₀‖ | Δt | 1 s | 10 s | 30 s | 60 s |
+  |---|---|---|---|---|---|
+  | 0.2 rad/s (11°/s) | 0.01 | 0.004° | 0.03° | 0.12° | 0.37° |
+  | 0.5 rad/s (29°/s) | 0.01 | 0.03° | 0.22° | 1.4° | **5.4°** |
+  | 1.0 rad/s (57°/s) | 0.01 | 0.10° | 1.3° | 11° | **43°** |
+  | 1.4 rad/s (79°/s) | 0.01 | 0.19° | 3.4° | 28° | **112°** |
+  | 0.5 rad/s | 0.001 | 0.003° | 0.02° | 0.14° | 0.54° |
+  | 1.0 rad/s | 0.001 | 0.01° | 0.13° | 1.1° | 4.2° |
+  | 1.4 rad/s | 0.001 | 0.02° | 0.34° | 2.8° | 11° |
+
+  The error grows much faster than linearly in time; Δt = 0.001 gives exactly 10× less (first order) for 10× the
+  cost. 3.7 rad/s (≈ 210°/s) is aerobatic and was dropped from the meeting document as unrealistic.
+
+  **Time step vs. the fastest mode (my estimate, 2026-12-03, Aerosonde, not measured in the sim):** roll
+  subsidence λ ≈ q̄ S b C_ℓp (b/2V) / I_xx ≈ −23 s⁻¹ at 25 m/s, −32 s⁻¹ at 35 m/s, so τ ≈ 0.03–0.045 s; the
+  short period is slower (ω ≈ 10 rad/s). At Δt = 0.01, |λΔt| ≈ 0.23–0.32: explicit Euler's per-step error
+  ≈ (λΔt)²/2 ≈ 3–5 % (needs Δt ≲ τ/10 ≈ 0.003 s, so 0.001 s in practice), RK4's ≈ (λΔt)⁵/120 ≈ 10⁻⁵ (fine at
+  0.01 s). A stiff cable (frequency √(k/m)) may set a tighter limit regardless of the scheme. Settles the "mild
+  flag" at the end of §2.1.
+
 **Diagnosis (derived, confirmed numerically):** not a code bug; it is explicit Euler. Euler holds the rates constant
 over a step. Per step it drops ½Δt² ω̈ in the ω update and ½Δt² ω̇ in the R update (the rotation vector over a step
 is ≈ Δt ω + ½Δt² ω̇), the same structure as position dropping ½Δt² a in Module 3. For a clean spin ω̇ = 0, so
@@ -534,9 +565,13 @@ Dzhanibekov effect): a small disturbance grows as δ̈ = Ω² (I₂ − I₁)(I�
 periodically. The test spins stayed clean only because their x, z components are exactly zero. A perturbed spin with
 the known flip period is a good future test of the gyroscopic term.
 
-**Consequence:** the integrator choice and Δt must be settled before the simulator is trusted (PROJECT_PLAN §7.1
+**Decision (professor, 2026-12-03): RK4 is the standard integrator.** Still to choose: the SO(3) variant
+(Lie-group RK4 / RKMK reusing `so3_exp`, or quaternion RK4 + normalisation) and how it fits with Newton (cables,
+collisions), which will also be used (`PROJECT_PLAN.md` §8.0).
+
+**Consequence (2026-12-02, before the decision):** the integrator choice and Δt must be settled before the simulator is trusted (PROJECT_PLAN §7.1
 and §8.1, to discuss with the professor). Parked until then: chunk 36 (energy/momentum checks in the code), the
-high-accuracy reference as the "A" for tumbling, the Δt = 0.001 run, and the remedies (smaller Δt, Lie-group RK4,
+high-accuracy reference as the "A" for tumbling (dry runs done, see the extended table above), and the remedies (smaller Δt, Lie-group RK4,
 semi-implicit/symplectic schemes).
 
 ---
@@ -661,10 +696,11 @@ Paper values (lift/drag only):
 C_Yβ is not in the paper → B&M. T_max not in the paper.
 All of these must match the airframe chosen for Modules 1–2.
 
-[ ] sourced from: ______
+~~[ ] sourced from: ______~~ Moot since §3.6: repo Aerosonde set (Part C).
 
-**Convention note (my derivation — to check):** e_Y = e_a × e_L points to the aircraft's right at β = 0
-(forward × up = right), i.e. the same direction as FRD's y-axis — so B&M's C_Yβ may carry over without a sign flip.
+~~**Convention note (my derivation — to check):** e_Y = e_a × e_L points to the aircraft's right at β = 0
+(forward × up = right), i.e. the same direction as FRD's y-axis — so B&M's C_Yβ may carry over without a sign flip.~~
+Moot since §3.6: C_Yβ is used in FRD via the sandwich (§1.3b).
 
 ### 3.3 Modelling assumptions
 
@@ -672,7 +708,9 @@ All of these must match the airframe chosen for Modules 1–2.
 > (control-surface terms C_Lδe, C_Dδe, C_Yδa, C_Yδr; rate terms C_Lq, C_Dq, C_Yp, C_Yr; stall blending eqs. 4.9–4.10)
 > and the discussion item is resolved. Still true: f_ext = 0 for now. Remaining fidelity questions: B&M's model is
 > itself quasi-steady and fitted (no unsteady aerodynamics, propwash, ground effect); validity limits are not yet
-> enforced or flagged (only the low-airspeed flag exists).
+> enforced or flagged (only the low-airspeed flag exists). **Decision (2026-12-03):** this fidelity is enough for
+> now (a large step up from the simplified polar); not raised with the professor. Also noted, my observation, not
+> checked: eq. 4.11 builds drag from the linear C_L, a pre-stall form, so drag at very high α is extrapolated.
 
 - **Control surfaces have negligible effect on lift and drag** — C_L, C_D, C_Y independent of u (same as the paper's
   Step 5). (Paper eq. 10 allows dependence on u in general.)
@@ -680,7 +718,7 @@ All of these must match the airframe chosen for Modules 1–2.
 - **Linear, pre-stall polar** — valid up to α ≈ 8°–12° (paper App. III). Beyond stall it over-predicts lift.
   Note: the paper's own Sec. V example reports α ≈ 16°, beyond this stated range.
 - **f_ext^W = 0** for now — later from the cable.
-- [ ] **Discussion to have:** move to B&M's fuller force model (stall blending of C_L, pitch-rate terms C_Lq, C_Dq,
+- [x] (resolved 2026-12-02, §3.6) **Discussion to have:** move to B&M's fuller force model (stall blending of C_L, pitch-rate terms C_Lq, C_Dq,
   control terms C_Lδe, C_Dδe, full C_Y)?
 
 > ⚠ **FLAG — these simplifications are a starting point, probably NOT acceptable for the final simulator.**
