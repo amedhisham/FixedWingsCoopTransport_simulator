@@ -90,3 +90,33 @@ Measured numbers are in `PROJECT_PLAN.md` §7.1 ("Launch overhead vs. GPU work")
   `PROJECT_PLAN.md` §9.2).
 - The first launch of a new or edited kernel prints "Module ... load ... (compiled)" and takes ~0.5–2 s; later runs
   load from the cache.
+- **Driver/library mismatch** (2026-12-02): an automatic Ubuntu update replaced the NVIDIA driver libraries while the
+  old kernel module was still loaded. Symptoms: `nvidia-smi` "Driver/library version mismatch", Warp "CUDA driver not
+  available" and `Invalid device identifier: cuda:0`. Fix: reboot. (Optional: hold the `nvidia-*-580` packages to
+  upgrade on purpose.)
+
+## 7. Patterns and gotchas met while building Modules 1–3 (2026-12-01/02)
+
+- **Package layout:** `codes/sim/` is a package (empty `__init__.py`); inside it use relative imports
+  (`from .air_data import air_data`); the script `codes/main.py` uses absolute ones (`from sim.kernels import step`).
+  `@wp.func`s from other files work in kernels (Warp compiles each file as its own module and links them). No
+  `wp.init()` in package files.
+- **`@wp.func` can return several values** (`a, b = f(x)`), all value types. Arguments are single values (`vec3`,
+  `mat33`, `float`, structs), not arrays: the kernel picks out `[e, j]` and passes them in.
+- **Inside a kernel, define a variable before an `if` and override it inside** (e.g. Taylor default, closed form in
+  `if theta >= 1e-2:`). A variable that exists in only one branch causes trouble.
+- **Matrices are indexed by rows:** `R[0]` is the first row. For columns, transpose first (`wp.transpose(R)[0]`).
+  Build from columns with `wp.matrix_from_cols(c, s, n)`. `wp.skew(phi)` gives [φ]×; `wp.identity(n=3, dtype=float)`.
+- **`mat33` and structs can be kernel arguments by value** (e.g. `I_B: wp.mat33`), built on the host with
+  `wp.mat33(numpy_3x3_float32)` (row by row).
+- **`@wp.struct`:** a fixed bundle of named floats, passed as one argument (`c.Cm_q` inside). Fill on the host with
+  `c = MyStruct(); setattr(c, name, value)`; `MyStruct.vars` lists the field names. Our `coeffs_from_dict` fills every
+  field by name and raises `KeyError` if one is missing.
+- **float32 `exp` overflows to `inf` (no error) above ~e^88**, and inf/inf = NaN. Rearrange formulas so overflow ends
+  in const/inf = 0 (the σ rewrite, `SIM_MODEL_NOTES.md` §3.6). Likewise avoid 1 − cos θ for small θ (cancellation;
+  use 2 sin²(θ/2)) and √(1 − x²) (can go negative by round-off; use a sum of squares).
+- **Pylance warning** "Call expression not allowed in type expression" on `wp.array(dtype=...)` annotations: harmless.
+- **A kernel's argument list must match the launch `inputs` order**; same-type arguments swapped (e.g. `T_min`,
+  `T_max`) are not caught. Keep the grouping: state, inputs, recording, diagnostics, scalars, constants.
+- **ρ = 0 is a cheap regression knob:** it zeroes all aerodynamic forces and torques, so any new aero wiring must
+  reproduce the no-air results bit for bit.

@@ -1,3 +1,121 @@
+# Part 0: Simulator architecture and shared blocks (decided 2026-12-01)
+
+## 0.1 Architecture
+
+- **One fused Warp kernel per time step** (`step` in `codes/sim/kernels.py`), one thread per **environment**,
+  looping over its aircraft (§0.3). Each module (and each shared block such as air data) is a `@wp.func`, an inlined
+  device function traceable to its equations here and testable on its own; the kernel chains them. (Why: launch
+  overhead and memory bandwidth, see `PROJECT_PLAN.md` §7.1 and `WARP_NOTES.md` §4–5.)
+- **Modules return derivatives; only the kernel integrates.** `translational_dynamics` returns (ṗ, v̇),
+  `rotational_dynamics` returns ω̇; the kernel applies explicit Euler / Lie–Euler. An integrator upgrade (e.g. RK4)
+  then changes only the kernel.
+- **Constants** are kernel arguments (scalars, `mat33`, `vec3`) or `@wp.struct`s (`MomentCoeffs`, `ForceCoeffs` in
+  `codes/sim/params.py`, filled from the printed FRD numbers by `coeffs_from_dict`).
+- **Current per-aircraft order in the kernel (2026-12-02):** read state k (p, v, R, ω) → `air_data` (+ low-airspeed
+  flag) → clamp u to ±δ_max → `aero_torque` (Module 1) and `aero_force` (Module 3 aero), both from the same air data
+  and u_sat → `translational_dynamics`, `rotational_dynamics` → p, v, ω by explicit Euler, R by
+  orthonormalise(R_k exp(Δt[ω_k]×)) → write state k+1 and histories.
+- **Modules exchange data through value types, not `wp.array`s.** Within a step, results pass from one module to
+  the next as function arguments and return values (`float`, `wp.vec3`, `wp.mat33`), which live in registers.
+  E.g. τ_aero^B goes from Module 1 to Module 2 as a returned `vec3`, never written to a GPU array and read back.
+- **`wp.array`s (GPU memory buffers, allocated from Python) are used only for:**
+  - **state** that carries over between steps: p, v, R, ω;
+  - **inputs** from outside the kernel: T, u, f_ext, w (and per-aircraft constants if ever needed);
+  - **logging and diagnostics** we choose to keep: histories, flags, and intermediates such as α, β only if we want
+    to record them.
+- **Euler timing rule:** every module evaluates its derivatives from the state at step k (p_k, v_k, R_k, ω_k).
+  Shared quantities (air data) are computed once at the start of the step from that state, never carried over from
+  the previous step's partial updates (e.g. v_{k+1} with R_k would be a state that never existed).
+
+## 0.2 Shared block: air data
+
+(paper eqs. 4, 5, 6, 8, 9; used by Module 1 and Module 3. Previously listed inside Module 1, §1.4.)
+
+**Inputs:** v_k^W, R_k (state), w_k^W (environment, per aircraft, zero for now), ρ, ε (constants).
+
+**Equations, in order:**
+
+1. v_a^B = Rᵀ (v^W − w^W)   (eqs. 4–5 combined: rotate the air-relative velocity, then normalise once)
+2. V_a = ‖v_a^B‖   (true airspeed, unfloored; used for the flag and for logging)
+3. ‖v_a‖_ε = max(V_a, ε),  ẽ_a^B = v_a^B / ‖v_a‖_ε,  q̄ = ½ ρ ‖v_a‖_ε²   (regularisation, paper after eq. 6; equal
+   to the unregularised e_a^B and q = ½ρV_a² (eq. 6) whenever V_a ≥ ε)
+4. α = atan2(−v_{a,z}^B, v_{a,x}^B)   (eq. 8)
+5. β = atan2(−v_{a,y}^B, √((v_{a,x}^B)² + (v_{a,z}^B)²))   (eq. 9)
+
+**Steps 4–5 are our reformulation of eqs. 8–9 (derived 2026-12-01, to check together):** in B the triad is
+(c, s, n) = (e₁, e₂, e₃), so e_a·c, e_a·s, e_a·n are the components of e_a^B. atan2 depends only on the ratio of
+its arguments, so multiplying both by V_a changes nothing; and for a unit e_a, √(1 − e_y²) = √(e_x² + e_z²).
+Hence the forms above equal eqs. 8–9 exactly. Why use them: they don't need a unit vector (the regularised ẽ_a is
+not unit when V_a < ε, which would make the paper's √(1 − e_y²) give a wrong β); a sum of squares can't go
+negative through round-off (1 − e_y² can, giving NaN); and atan2(0, 0) = 0 in Warp, so V_a = 0 gives no NaN.
+
+**Outputs (value types, to Modules 1 and 3):** V_a, ẽ_a^B, α, β, q̄. (ẽ_a^B is currently unused: with B&M's force
+directions, §3.6, the force needs only α and β. It is kept for the paper's eq. 7 form and for logging.)
+
+**Diagnostic:** if V_a < ε, a per-aircraft `low_airspeed` flag (int array) is set to 1 and never reset (sticky).
+After the run, Python reports flagged aircraft with `warnings.warn`, without interrupting the run. It should never
+trigger in normal flight.
+
+**Constants:** ρ = 1.2682 kg/m³ (Aerosonde sets; paper Sec. V uses ISA 1.225). ε = 1.0 m/s, **placeholder**: the
+paper gives no value; must be far below the stall speed of the chosen airframe (`PROJECT_PLAN.md` §7.1).
+
+**Sign conventions of α and β vs. B&M (derived 2026-12-01, to check together):** B&M define α = atan(w_r/u_r) and
+β = arcsin(v_r/V_a) with FRD body components (u_r forward, v_r right, w_r down). In FLU, v_r = −V_a (e_a·s) and
+w_r = −V_a (e_a·n), which gives exactly eqs. 8 and 9. So **α and β mean the same in the paper and in B&M**
+(positive α = nose above the airflow; positive β = moving to the right). They are defined by formula from the flow,
+not as rotations about an axis, so they don't depend on axis directions. The FRD→FLU sign flips live in the
+coefficients (C_m, C_n, …), the rates (q, r) and I_xz, not in α and β (Part C, C.4 issue 5).
+
+**Implementation:** `air_data(v_W, w_W, R, rho, eps)` in `codes/sim/air_data.py`, called once per aircraft at the
+top of the loop in the step kernel (`codes/sim/kernels.py`). Tested 2026-12-01: (20, 0, −2) m/s gives α = +5.71°; (20, 3, 0) gives β = −8.53°; V_a = 0 gives no NaN
+and sets the flag.
+
+**Warp check:** no red flags. One mat33ᵀ·vec3, a length, a max, two atan2 and one sqrt per aircraft; no arrays inside.
+
+## 0.3 Environment structure: N environments × n aircraft (decided 2026-12-01)
+
+- **N independent environments** run in parallel (the scale: thousands). **Each environment = n aircraft (3–6) + one
+  load**, coupled through n cables.
+- **Two kinds of work per step:**
+  - per-aircraft: air data, Modules 1–3, the cable force on that aircraft. Depends on that aircraft and its
+    environment's load; naturally parallel over N × n.
+  - per-environment: the load's dynamics (sum of the n cable forces, integration). Depends on all n aircraft;
+    naturally parallel over N.
+- **Data layout** (batch dimensions first, `WARP_NOTES.md` §1): aircraft quantities are 2-D arrays of shape (N, n),
+  indexed `[env, j]`; load quantities are 1-D arrays of shape (N,). The current single-aircraft code is the special
+  case of 1-D arrays.
+- **Threading, first choice: one thread per environment (launch `dim=N`), looping over its n aircraft.**
+  n is read from the array shape (`p.shape[1]`), not passed separately. Per step:
+  1. for j = 0…n−1, all from the state at step k: air data, aerodynamics, (later) the cable force between aircraft j
+     and the load, added to a running sum of forces on the load; then integrate aircraft j and **write its state
+     k+1 immediately**;
+  2. after the loop: (later) integrate the load with the summed cable forces and write its state k+1.
+
+  Why aircraft j can be written inside the loop: its cable force depends only on its own state and the load's state
+  at step k; aircraft never read each other's state, and the load is updated only after the loop. So the Euler timing
+  rule holds. (An earlier three-pass version, compute all forces, then the load, then integrate all aircraft, would
+  have had to keep n intermediate results between passes; Warp has no variable-size local storage in a kernel, and
+  the one-pass version needs only one running sum.)
+
+  Why per environment: the coupling is a plain loop in one thread (no synchronisation between threads); still one
+  fused kernel per step with intermediates in registers; and the per-aircraft `@wp.func`s are unchanged, since they
+  act on one aircraft's value types whoever calls them. Without a load, the n aircraft simply don't interact.
+- **Layout test (free):** while aircraft don't interact, the same aircraft run as 1 environment with n aircraft and as
+  n environments with 1 aircraft must give bit-for-bit identical results; any difference is an indexing bug.
+- **Trade-off, open (decide by measurement once the real kernels exist):** parallelism is N, not N × n. For small N
+  (e.g. 1000 environments) the GPU is under-filled and launch-bound (`PROJECT_PLAN.md` §7.1). Alternative: one
+  thread per aircraft (an (N, n) launch) for the per-aircraft physics, plus a per-environment step for the load
+  (a second launch with cable forces passed through arrays, or Warp's block-level/tile features to share data
+  between the threads of one environment). The physics functions are the same either way.
+- **Constraint:** arrays are rectangular, so n is fixed within a batch. Mixed fleets (different n per environment)
+  would need padding to the largest n plus a mask for unused slots.
+- **Consequence for the modules being written now:** every module stays a pure `@wp.func` on one aircraft's value
+  types. The arrays become (N, n) and the kernel becomes per-environment when the cable and load arrive (build
+  stage 2 in `PROJECT_PLAN.md` §5.1: n aircraft + point-mass load).
+
+---
+---
+
 # Part A: Rotational dynamics (Modules 1–2)
 
 ## Module 1: control surfaces → aerodynamic torque
@@ -22,21 +140,27 @@
 
 **Inside, in order**
 
-1. Air data: v_a^W (eq. 4) → v_a^B, e_a^B (eq. 5) → V_a = ‖v_a^B‖ → α (eq. 8), β (eq. 9)   (§1.4)
-2. C_passive(α, β, ω^B) — B&M passive moment equations (§1.2.2)
-3. B_eff u — B&M control terms (§1.2.1)
-4. C = C_passive + B_eff u   (eq. 27)
-5. Dynamic pressure: q = ½ ρ V_a²   (eq. 6); regularised q̃ = ½ ρ max(V_a, ε)² when V_a is small
-6. Aerodynamic torque, eq. 12 **without the D_ω ω^B term** (§1.3):
-
-   τ_aero^B = q S ( C_ℓ b e₁^B + C_m c̄ e₂^B + C_n b e₃^B )  =  q S ( b C_ℓ , c̄ C_m , b C_n )ᵀ
+1. Air data: V_a, ẽ_a^B, α, β, q̄ from the shared block (Part 0, §0.2), computed once per step and passed in
+   (the definitions in §1.4 below are kept for reference)
+2. **FRD sandwich, bottom (§1.3b):** ω_FRD = (p, −q, −r); α, β and the saturated u = (δ_a, δ_e, δ_r) unchanged
+3. C_passive(α, β, ω) — B&M passive moment equations (§1.2.2), verbatim in FRD with the printed numbers
+4. B_eff u — B&M control terms (§1.2.1), same
+5. C = C_passive + B_eff u   (eq. 27)
+6. Dynamic pressure q̄ from the shared air data block (§0.2); rate terms use V = max(V_a, ε)
+7. Aerodynamic torque, eq. 12 **without the D_ω ω^B term** (§1.3), in FRD: m_FRD = q̄ S ( b C_ℓ , c̄ C_m , b C_n )ᵀ
+8. **FRD sandwich, top:** τ_aero^B = (ℓ, −m, −n)   (FLU)
 
 **Output**
 
 - τ_aero^B ∈ ℝ³ — aerodynamic moment about the CoM, body frame [N·m]
 - (intermediate, useful for logging/debugging: C = (C_ℓ, C_m, C_n)ᵀ, α, β, V_a, q)
 
-**Open items touching this module:** FRD→FLU signs; D_ω drop to confirm with professor (§1.3).
+**Open items touching this module:** D_ω drop to confirm with professor (§1.3); FRD→FLU handled by the sandwich
+(§1.3b; the flip rule is on the professor list, `PROJECT_PLAN.md` §8.1); deflection limits δ_max unsourced
+(placeholder 0.5 rad); not yet validated (tests C1/C2, `PROJECT_PLAN.md` §7.1b).
+
+**Data now sourced (2026-12-02):** all coefficients, b, c̄, S, ρ from the repo Aerosonde set (Part C.4b); the
+"[ ] sourced from: ______" blanks in §1.2 below are filled by that.
 
 **Implementation check (Warp):** no red flags. Pure per-aircraft algebra (Rᵀv, norm, atan2, max, 3×3·u, clamp,
 scalar q, componentwise scaling of a vec3), one thread per aircraft; constants in a struct (or per-aircraft arrays
@@ -83,7 +207,7 @@ moment model, and inertia. Check the edition for the exact table.
 **Also needed with it:** deflection limits δ_a,max, δ_e,max, δ_r,max (saturation is applied on u).
 
 **Convention note:** B&M is FRD, the paper is FLU. Per the paper's footnote 2 (below eq. 26), the C_m and C_n rows
-flip sign; C_ℓ is unchanged. Deflection sign conventions still to be checked against B&M's definitions.
+flip sign; C_ℓ is unchanged. Deflection sign conventions: checked, physical definitions kept (§1.3b).
 
 #### 1.2.2 C_passive — passive moment coefficients (11 + 2 constants)
 
@@ -133,6 +257,58 @@ flip sign; C_ℓ is unchanged. Deflection sign conventions still to be checked a
   the term is dropped.
 
 ---
+
+### 1.3b FRD → FLU conversion of the moment model (agreed 2026-12-02)
+
+**Control-surface sign definitions (B&M §4.2.1, read from the book):** positive deflection by the right-hand rule
+about the hinge axis in FRD: elevator (hinge along body y, right) positive = **trailing edge down**; rudder (hinge
+along body z, down) positive = **trailing edge left**; ailerons positive = trailing edge down on each, with
+δ_a = ½(δ_a,left − δ_a,right), i.e. positive δ_a = left aileron down, right aileron up. Resulting moments in FRD
+(end of B&M §4.2): +δ_e → nose-down pitch (C_mδe < 0), +δ_a → right-wing-down roll (C_ℓδa > 0), +δ_r → nose-left
+yaw (C_nδr < 0). **Decision: we keep these physical definitions**, so deflections, like α and β, need no flip.
+
+**Rules:** in FLU, p stays, q and r flip; C_ℓ stays, C_m and C_n flip; α, β, δ stay. A term flips if exactly one of
+(its moment axis, its variable) flips.
+
+FLU form of the B&M moment model (flipped terms in bold):
+
+- C_ℓ = C_ℓ0 + C_ℓβ β + C_ℓp (b/2V) p **− C_ℓr (b/2V) r** + C_ℓδa δ_a + C_ℓδr δ_r
+- C_m = **−C_m0 − C_mα α** + C_mq (c̄/2V) q **− C_mδe δ_e**
+- C_n = **−C_n0 − C_nβ β − C_np (b/2V) p** + C_nr (b/2V) r **− C_nδa δ_a − C_nδr δ_r**
+
+C_mq and C_nr keep their sign (axis and rate both flip). Here p, q, r are the FLU components of ω^B and the
+coefficient values are B&M's (FRD) numbers as printed.
+
+**Implementation (decided 2026-12-02, the user's idea): the "FRD sandwich", used for both moments and forces.**
+Instead of flipping coefficients, convert the inputs to FRD, evaluate B&M's equations **verbatim with the printed
+numbers**, and convert the outputs back. FLU ↔ FRD body axes: T = diag(1, −1, −1) (its own inverse).
+1. ω_FRD = T ω = (p, −q, −r); α, β, δ unchanged (physical definitions);
+2. moments m_FRD from eqs. 4.15–4.16 (and the pitch moment of 4.5), forces f_FRD from eqs. 4.18–4.19;
+3. τ_aero^B = T m_FRD = (ℓ, −m, −n), F_aero^B = T f_FRD = (f_x, −f_y, −f_z).
+
+Mathematically identical to the coefficient flips above: the FLU equations and the flip table are exactly what you
+get by pushing T through B&M's equations, so they remain here as the explanation. Why the sandwich: the code
+equations are literally the book's (checkable line by line), the numbers are as printed (no conversion function, no
+per-coefficient rule), and there is one sign rule (T on vectors). It also makes comparison with mavsim direct.
+
+| | variable doesn't flip (1, α, β, p, δ) | variable flips (q, r) |
+|---|---|---|
+| C_ℓ (axis stays) | same | flip (C_ℓr) |
+| C_m, C_n (axis flips) | flip | same (C_mq, C_nr) |
+
+### 1.3c Implementation status (2026-12-02)
+
+- `codes/sim/params.py`: `MomentCoeffs` (`@wp.struct`: the 16 moment coefficients + b, c̄, S) and `AEROSONDE_FRD`
+  (repo numbers as printed, FRD), filled by `coeffs_from_dict` (no sign changes; FRD sandwich, §1.3b).
+- `codes/sim/rotational.py`: `aero_torque(alpha, beta, V_a, qbar, omega_B, u, c, eps)`: ω → FRD with T, B&M's
+  moment equations verbatim, m_FRD = q̄ S (b C_ℓ, c̄ C_m, b C_n) (eq. 12 without D_ω), τ = T m_FRD. Switching from
+  coefficient flips to the sandwich gave bit-identical results (as expected). The rate terms use V = max(V_a, ε). The dynamic pressure is called `qbar` inside, since q is also the
+  pitch rate.
+- `codes/sim/kernels.py`: new input u (δ_a, δ_e, δ_r) per aircraft, clamped once to ±delta_max (placeholder 0.5 rad
+  each, unsourced) before use, so the future B&M force model sees the same saturated deflections.
+- Checks so far: with ρ = 0, test B is bit-identical to before (wiring OK); with air on, the aircraft feel strong
+  aerodynamic moments (expected). **Not yet validated numerically or physically**: tests C1/C2 parked in
+  `PROJECT_PLAN.md` §7.1b.
 
 ### 1.4 Variables
 
@@ -232,6 +408,14 @@ eqs. 24–25 are their inverses and are not used)
 
   A(θ) ≈ 1 − θ²/6 + θ⁴/120,   B(θ) ≈ 1/2 − θ²/24 + θ⁴/720
 
+  **Implemented form of B (2026-12-01; standard trigonometric identity, not from the paper):** above the threshold,
+  B is computed as B(θ) = 2 (sin(θ/2) / θ)², using 1 − cos θ = 2 sin²(θ/2). Computing 1 − cos θ directly subtracts
+  two nearly equal numbers for small θ, which in float32 loses most significant digits just above θ_s; the sine form
+  has no subtraction. Implementation: `so3_exp(phi)` with φ = Δt ω, and `orthonormalise(R)`, both in
+  `codes/sim/rotational.py` (kept with Module 2 by choice; the rigid load will need them too, build stage 3).
+  Tested against a float64 Rodrigues reference: errors ≤ 1·10⁻⁷ across θ = 0, 10⁻⁵, both sides of θ_s, and large
+  angles, with no jump at the branch switch; exp of +90° about y maps e₁ to −e₃ (nose down, as expected in FLU).
+
   (Why not the first-order I + Δt[ω]×: it is not exactly a rotation — error O(θ²) per step — so it reintroduces the
   SO(3) drift, and small ‖ω‖ is the common case, e.g. steady straight flight. θ_s to be chosen with the float
   precision at implementation; ~1e-2 is reasonable in float32 with terms up to θ⁴.)
@@ -254,7 +438,7 @@ eqs. 24–25 are their inverses and are not used)
 - **Decision (for now): forward (explicit) Euler for all states** — simplest start, not the most accurate. The R
   update above is the same scheme on SO(3) ("Lie–Euler"): it uses only ω_k, held constant over the step, and is
   first-order like the ω update. Upgrading later (e.g. RK4) means upgrading all states together, with a rotation-group
-  version for R.
+  version for R. **⚠ Measured to be inaccurate for fast rotation (§2.5); upgrade pending the professor discussion.**
 
 **Output**
 
@@ -285,6 +469,19 @@ I_B =  [   0     I_yy    0   ]
 **Convention note (my derivation — to check):** FRD → FLU flips the y and z axes, so I_xx, I_yy, I_zz are unchanged
 and I_xz = ∫ x z dm **changes sign**.
 
+**Used in the code (2026-12-02, placeholder, Aerosonde J values from B&M Table E.2 / mavsim):** B&M's FRD matrix has
+−J_xz = −0.1204 off the diagonal; in FLU the product ∫ x z dm flips sign, so the entry becomes **+0.1204**:
+
+```
+       [ 0.8244   0      +0.1204 ]
+I_B =  [ 0       1.135    0      ]     (FLU, kg·m²; inverse computed once on the host)
+       [+0.1204   0       1.759  ]
+```
+
+Diagonal entries are integrals of squares and don't change. Physically the same mass distribution, written in other
+axes. The rotation tests don't depend on this sign (any symmetric positive-definite I_B works), but the real dynamics
+do. **[ ] To confirm with professor** (with the general FRD→FLU rule, Part C issue 5).
+
 ### 2.3 Modelling assumptions — τ_prop = 0, τ_ext = 0 (for now)
 
 - τ_prop^B: propeller reaction torque (paper eq. 13, τ_prop(u)). Set to 0; model later.
@@ -294,6 +491,53 @@ and I_xz = ∫ x z dm **changes sign**.
 ### 2.4 Variables
 
 **States (need initial conditions):** ω^B → ω₀, R → R₀ (already listed in §1.4). Both are integrated in this module.
+
+### 2.5 Implementation status and a MAJOR finding (2026-12-02)
+
+**Implemented:** `rotational_dynamics` (eq. 3 → ω̇, slots for τ_aero, τ_prop, τ_ext; τ_prop = τ_ext = 0 passed by the
+kernel), `so3_exp`, `orthonormalise`, and `aero_torque` (Module 1, B&M via the sandwich since 2026-12-02, §1.3c), all
+in `codes/sim/rotational.py`; wired into the `step` kernel: ω and R are now state, updated by explicit Euler
+(ω_{k+1} = ω_k + Δt ω̇_k) and Lie–Euler (R_{k+1} = orthonormalise(R_k exp(Δt[ω_k]×))). Placeholder I_B as in §2.2.
+`codes/main.py` has a switch `TEST = "A" | "B"`.
+
+**Note on the test results below:** they were obtained **without aerodynamics** (before Module 1 existed, or
+equivalently with ρ = 0, which makes all aerodynamic forces and torques zero). With air on, the aircraft are no
+longer torque-free, so these exact references (spins, conservation) no longer apply; rerun with ρ = 0 to reproduce.
+
+**Test A (static R: ω₀ = 0, Module 3 thrust cases):** R stays exactly R₀ (drift 0.0, bit-identical); all Module 3
+checks unchanged. Wiring Module 2 in broke nothing.
+
+**Test B (rotation, T = 0 so translation is free fall, Δt = 0.01 s, 10 s):**
+- Spins about the principal body y-axis (ω₀ = (0, 2, 0): closed-form branch; (0, 0.5, 0): Taylor branch): R matches
+  the exact R₀ exp(t[ω₀]×) to ≤ 9·10⁻⁷ at every step, ω stays exactly ω₀. The exp map, the product order R_k·exp(·)
+  and the renormalisation are correct. ‖RᵀR − I‖ ≤ 5·10⁻⁷ for all aircraft.
+- **Torque-free tumbling** (ω₀ = (1, 0.5, −0.8) and (3, 1, 2), not along a principal axis), compared with a
+  high-accuracy float64 reference (RK4, step Δt/100; dry run, not yet in the code):
+
+  | ‖ω₀‖ | attitude error at 1 s | 5 s | 10 s | energy gain (10 s) | world angular momentum change |
+  |---|---|---|---|---|---|
+  | ≈ 1.4 rad/s | 0.19° | 1.0° | **3.4°** | +1.8 % | 0.9 % |
+  | ≈ 3.7 rad/s | 0.85° | **21°** | **89°** | **+19 %** | 6.9 % |
+
+**Diagnosis (derived, confirmed numerically):** not a code bug; it is explicit Euler. Euler holds the rates constant
+over a step. Per step it drops ½Δt² ω̈ in the ω update and ½Δt² ω̇ in the R update (the rotation vector over a step
+is ≈ Δt ω + ½Δt² ω̇), the same structure as position dropping ½Δt² a in Module 3. For a clean spin ω̇ = 0, so
+nothing is dropped. For tumbling, ω̇ = f(ω) depends on ω (the gyroscopic term mainly turns ω's direction), so errors
+feed back (wrong ω → wrong ω̇ → wrong R) and compound. Energy: E_{k+1} = E_k + ½Δt² ω̇_kᵀ I ω̇_k, since ωᵀIω̇ = 0
+torque-free, so explicit Euler **always adds energy** to free rotation; measured/predicted growth = 1.0001.
+**Warning:** the translational part looked tame only because a was constant; with aerodynamics (stage 3) a depends
+on v and R, and the same feedback appears there.
+
+**Physics noted (standard result):** principal moments of the placeholder I_B ≈ 0.81, 1.135, 1.77 kg·m² (my
+calculation). The body y-axis has the intermediate moment, so spins about it are unstable (tennis-racket /
+Dzhanibekov effect): a small disturbance grows as δ̈ = Ω² (I₂ − I₁)(I₃ − I₂)/(I₁I₃) δ > 0 and the body flips
+periodically. The test spins stayed clean only because their x, z components are exactly zero. A perturbed spin with
+the known flip period is a good future test of the gyroscopic term.
+
+**Consequence:** the integrator choice and Δt must be settled before the simulator is trusted (PROJECT_PLAN §7.1
+and §8.1, to discuss with the professor). Parked until then: chunk 36 (energy/momentum checks in the code), the
+high-accuracy reference as the "A" for tumbling, the Δt = 0.001 run, and the remedies (smaller Δt, Lie-group RK4,
+semi-implicit/symplectic schemes).
 
 ---
 ---
@@ -307,23 +551,34 @@ f∥/f⊥ split, trajectory frame, solving for T and α — is **not needed**: T
 
 ### 3.1 Overview
 
+> **⚠ Superseded in part (2026-12-02):** steps 2–4 below (paper eq. 7 directions + simplified polar), the constants
+> list, §3.2 (data), most of §3.3 (assumptions) and the eq. 7 directions in §3.4 describe the **original plan**. The
+> implemented aerodynamic force is the **full B&M model, §3.6** (FRD sandwich, needs ω and u, coefficients from the
+> repo set). Steps 1 and 5–9 (air data, thrust, force sum, eq. 2, eq. 1) are as implemented. Kept for the record.
+
 **Inputs**
 
-- Control: T — thrust magnitude, T ≥ 0 (saturated to T_max)
-- States: p_k^W, v_k^W, R_k   (ω^B not needed: rate terms in the force coefficients are dropped, §3.3)
-- Environment: w^W
-- External force: f_ext^W = 0   (assumed for now, §3.3; later from the cable)
+- Control: T: thrust command, per aircraft. Clamped **inside the kernel** to T_sat = clamp(T, T_min, T_max), so no
+  controller or policy can apply impossible thrust; the raw command is kept, so commanded vs. applied can be logged.
+  T_min = 0 for now (a tractor propeller can't push backwards; some airframes, e.g. reversible-pitch propellers, can,
+  hence a parameter), T_max = 10⁶ N placeholder (unsourced, C.4 issue 2).
+- States: p_k^W, v_k^W (integrated here)
+- Inputs from other modules: R_k (from Module 2; fixed dummy values while Module 3 is built alone)
+- Environment: w^W, per aircraft (zero for now); enters through the air data block (§0.2)
+- External force: f_ext^W, per aircraft, an input slot (zero for now, §3.3; later from the cable)
+- From the shared air data block (§0.2): V_a, α, β, q̄
+- **Since §3.6:** also ω^B (state, rate terms) and the saturated deflections u_sat (input, clamped in the kernel)
 
 **Constants inside**
 
-- Lift / drag / side force: C_Lα, C_D0, k, C_Yβ   (§3.2)
+- Lift / drag / side force: ~~C_Lα, C_D0, k, C_Yβ (§3.2)~~ → the `ForceCoeffs` struct (B&M, §3.6)
 - ρ, S   (§1.2.3), ε   (as in Module 1)
-- m — mass; g — gravitational acceleration, g^W = −g e₃^W (z-up world, paper Sec. II)   (§3.2)
+- m = 11 kg (repo Aerosonde, placeholder); g = 9.81 m/s², g^W = −g e₃^W (z-up world, paper Sec. II)
 - Δt — integration time step (same as Module 2)
 
 **Inside, in order**
 
-1. Air data (as §1.4): v_a^B, e_a^B → V_a, α, β, q
+1. Air data: from the shared block (§0.2), computed once at the start of the step
 2. Aerodynamic directions, eq. 7:
 
    e_D^B = − e_a^B,   e_L^B = ( n^B − (n^B·e_a^B) e_a^B ) / ‖ n^B − (n^B·e_a^B) e_a^B ‖,   e_Y^B = e_a^B × e_L^B   (7)
@@ -341,11 +596,14 @@ f∥/f⊥ split, trajectory frame, solving for T and α — is **not needed**: T
 
 5. Thrust, eq. 13 (tractor propeller):
 
-   F_prop^B = T u_t^B,   u_t^B = c^B = e₁^B   (13)
+   F_prop^B = T_sat u_t^B,   u_t^B = c^B = e₁^B   (13)
 
 6. Map to world and add the external force (eq. 11 and the force terms of eq. 2):
 
    F^W = R ( F_prop^B + F_aero^B ) + f_ext^W
+
+   (the two body-frame forces are added first and rotated once; f_ext is already in world coordinates. Gravity is
+   kept out of F^W and added as an acceleration in step 7, as in the paper.)
 
 7. Translational dynamics, eq. 2:
 
@@ -372,15 +630,18 @@ f∥/f⊥ split, trajectory frame, solving for T and α — is **not needed**: T
 - v_{k+1}^W, p_{k+1}^W — velocity and position at the next step (v fed back to Modules 1 and 3)
 - (intermediate, for logging/debugging: F^W, C_L, C_D, C_Y, F_aero^B, F_prop^B)
 
-**Open items touching this module:** model fidelity — simplified polar vs B&M's full force model (§3.3);
-C_Yβ sign convention (§3.2).
+**Open items touching this module:** ~~model fidelity (simplified polar vs B&M)~~ resolved: full B&M (§3.6);
+~~C_Yβ sign convention~~ resolved by the sandwich; T_max unsourced (placeholder 10⁶ N); not yet validated (glide
+test C first, `PROJECT_PLAN.md` §7.1b).
 
-**Implementation check (Warp):** no red flags. Per-aircraft vector algebra (dot, cross, normalise, mat33·vec3) and
-two axpy updates. Guard the normalisation in e_L: its denominator vanishes if the airflow is along the wing normal
-(α = ±90°) — outside the model's validity anyway, but must not produce NaN. Low-airspeed case handled by the ε
-regularisation.
+**Implementation check (Warp):** no red flags. Per-aircraft vector algebra (mat33·vec3, clamp) and two axpy updates.
+(The eq. 7 normalisation guard is no longer needed: B&M's directions use only cos α, sin α.) Low-airspeed case
+handled by the ε regularisation; σ overflow handled (§3.6).
 
 ### 3.2 Data to source (4 constants + thrust limit + mass)
+
+> **Superseded (2026-12-02):** the force coefficients now come from the repo Aerosonde set for the B&M model (§3.6);
+> m = 11 kg (repo). Still open: T_max (placeholder 10⁶ N).
 
 - C_Lα — lift-curve slope [1/rad]
 - C_D0 — zero-lift drag
@@ -407,6 +668,12 @@ All of these must match the airframe chosen for Modules 1–2.
 
 ### 3.3 Modelling assumptions
 
+> **Status (2026-12-02):** with the full B&M model (§3.6), the first three assumptions below are **no longer made**
+> (control-surface terms C_Lδe, C_Dδe, C_Yδa, C_Yδr; rate terms C_Lq, C_Dq, C_Yp, C_Yr; stall blending eqs. 4.9–4.10)
+> and the discussion item is resolved. Still true: f_ext = 0 for now. Remaining fidelity questions: B&M's model is
+> itself quasi-steady and fitted (no unsteady aerodynamics, propwash, ground effect); validity limits are not yet
+> enforced or flagged (only the low-airspeed flag exists).
+
 - **Control surfaces have negligible effect on lift and drag** — C_L, C_D, C_Y independent of u (same as the paper's
   Step 5). (Paper eq. 10 allows dependence on u in general.)
 - **Rate terms dropped from the force coefficients** (e.g. B&M's C_Yp, C_Yr) — small.
@@ -426,21 +693,162 @@ All of these must match the airframe chosen for Modules 1–2.
 
 ### 3.4 Variables
 
-- **New control input:** T (thrust magnitude).
-- **Aerodynamic directions** e_D, e_L, e_Y — computed every step from the air data and the body axes (eq. 7); no
-  initial conditions.
+- **New control input:** T (thrust command; saturated to T_sat ∈ [T_min, T_max] inside the kernel).
+- ~~**Aerodynamic directions** e_D, e_L, e_Y (eq. 7)~~ — not used since §3.6 (B&M directions from α).
+- **New control input since §3.6:** u = (δ_a, δ_e, δ_r) (shared with Module 1).
 - **States (need initial conditions):** v^W → v₀, R → R₀ (listed in §1.4); **new: p^W — CoM position, world frame → p₀.**
   v and p are integrated in this module; R comes from Module 2.
 - Note: p is not used by any force yet (w uniform, f_ext = 0); it will be once the wind is a field w(t, p) or the
   cable is attached.
+
+### 3.5 Implementation status
+
+**Code layout (updated 2026-12-02).** Modules follow the notes file by file; physics files contain only
+`@wp.func`s that take and return one aircraft's value types.
+
+- `codes/sim/air_data.py`: `air_data` (§0.2).
+- `codes/sim/translational.py` (Module 3): `translational_dynamics` (eqs. 13, 11, 2, 1; returns the **derivatives**
+  (ṗ, v̇), does not integrate; T clamped inside), `lift_coeff` (eqs. 4.9–4.10), `drag_coeff` (eq. 4.11) and
+  `aero_force` (eqs. 4.19, 4.18 via the FRD sandwich), §3.6.
+- `codes/sim/rotational.py` (Modules 1–2): `aero_torque` (§1.3b–c), `rotational_dynamics` (eq. 3 → ω̇), `so3_exp`,
+  `orthonormalise` (§2.1).
+- `codes/sim/params.py`: `MomentCoeffs`, `ForceCoeffs` (`@wp.struct`, FRD numbers as printed), `AEROSONDE_FRD` (one
+  dict, repo values), `coeffs_from_dict(struct_type, values)`.
+- `codes/sim/kernels.py`: the single `step` kernel, per-aircraft order as in §0.1. **Explicit Euler lives only here.**
+  Kernel arguments, in order: state p, v, R, ω; inputs T, u, f_ext, w; recording p_hist, v_hist, R_hist, omega_hist;
+  diagnostics low_airspeed; scalars k, dt, g, m, T_min, T_max, ρ, ε; I_B, I_B⁻¹; moment_coeffs, force_coeffs;
+  delta_max.
+- `codes/main.py`: the run script: host-side arrays (inputs and test cases), placeholders (m = 11 kg, ρ = 1.2682,
+  ε = 1 m/s, T_min = 0, T_max = 10⁶ N, δ_max = 0.5 rad, I_B as in §2.2), launch loop, low-airspeed warning, and the
+  validation (switch `TEST = "A" | "B"`; ρ = 0 switches aerodynamics off). Validation to move to `codes/tests/`.
+
+Restructuring check: after moving the code into `sim/`, the validation output was identical to before.
+
+Built in stages, each validated before the next:
+
+- **Stage 1 (gravity only), validated 2026-12-01.** Three trajectories compared at every step: A = exact solution,
+  B = the same Euler recursion in numpy float64, C = the Warp kernel (float32). B − A matches the derived Euler error
+  p_k = p(t_k) + ½ g Δt t_k e₃ to ~10⁻¹² m (velocity exact); C − B is float32 round-off, 1.7–2.6 mm over 10 s
+  (Δt = 0.01).
+- **Stage 2 (full eq. 2 with thrust, F_aero = 0, f_ext = 0, R and T fixed per aircraft), validated 2026-12-01.**
+  Constant acceleration a = −g e₃ + (T_sat/m) R e₁; derived Euler error generalises to p_k = p(t_k) − ½ Δt t_k a.
+  Four cases: hover (nose up, T = m g → a = 0), 30° nose-up with 50 N, T = −50 N (lower clamp → free fall,
+  identical to stage 1), T = 2·10⁶ N (upper clamp → T_max). B − A matched the prediction to 1.7·10⁻⁸ m; C − B was
+  float32 round-off (12 mm for hover, 16.7 m out of 4.5·10⁶ m for the T_max case; linear accumulation, see
+  `PROJECT_PLAN.md` §7.1).
+- **Air data block (§0.2) added**, with wind input and the low-airspeed flag (flag tested with ε = 100 m/s).
+- **Stage 3 (aerodynamic force), implemented 2026-12-02:** full B&M model, §3.6. Wiring checked with ρ = 0
+  (bit-identical); not yet validated with air on (glide test C next, `PROJECT_PLAN.md` §7.1b).
+- The A/B/C checks above were run without aerodynamics; with air on they no longer apply (rerun with ρ = 0).
+- Dummy inputs in `main.py` (T, u, f_ext, w) stand in for a controller, the cable model and a wind model; R_np is
+  now the initial attitude R₀ (R is state since Module 2). The validation section will move to a test file.
+
+### 3.6 Stage 3: B&M aerodynamic force model (agreed 2026-12-02)
+
+**Decision:** full B&M force model ("all in"), with B&M's own force directions (coefficients and directions come
+as a pair: stability-frame lift/drag, body-axis side force). This replaces the simplified polar of §3.1 steps 2–4
+and addresses most of the §3.3 FLAG (stall, control-surface and pitch-rate effects). It coincides with the paper's
+eq. 7 directions at β = 0 (paper's "Remark (Lift definition)").
+
+**Source:** B&M §4.2.2, eqs. 4.6–4.11 and the summary eqs. 4.18–4.19 (aerodynamic part only; gravity and propulsion
+are handled elsewhere in our model).
+
+**Lift with stall (eq. 4.9):** C_L(α) = (1 − σ(α)) (C_L0 + C_Lα α) + σ(α) · 2 sign(α) sin²α cos α
+(linear lift blended into flat-plate lift, eq. 4.8).
+
+**Blending function (eq. 4.10):** with a = e^(−M(α−α₀)), b = e^(M(α+α₀)):
+σ(α) = (1 + a + b) / ((1 + a)(1 + b)). σ ≈ 0 for |α| < α₀ (linear), σ ≈ 1 beyond (stalled).
+
+**Implemented form of σ (our rewrite, derived 2026-12-02, checked together):**
+1. (1 + a)(1 + b) = 1 + a + b + ab, so the numerator is the denominator minus ab;
+2. σ = 1 − ab / ((1 + a)(1 + b));
+3. ab = e^(−Mα + Mα₀) e^(Mα + Mα₀) = e^(2Mα₀), independent of α.
+
+So **σ = 1 − e^(2Mα₀) / ((1 + a)(1 + b))**. Identical to eq. 4.10. The denominator is always > 1, since a, b > 0
+(exponentials), so the division is always defined. **Why:** with M = 50, a or b overflow float32 at large |α| (e.g.
+e^(124) at α = 2 rad; float32 max ≈ e^(88)), and the original form gives inf/inf = NaN; the rewrite gives
+const/inf = 0, so σ = 1, the correct limit. e^(2Mα₀) = e^(47) ≈ 2.6·10²⁰ fits in float32.
+
+**Lift slope estimate (unnumbered, between eqs. 4.10 and 4.11):** C_Lα ≈ π AR / (1 + √(1 + (AR/2)²)), AR = b²/S.
+Not used in the model (the repo gives C_Lα); **sanity check only**: AR ≈ 15.2 gives 5.51 vs the repo's 5.61 ✓.
+
+**Quadratic drag (eq. 4.11):** C_D(α) = C_Dp + (C_L0 + C_Lα α)² / (π e AR).
+
+**Totals (eqs. 4.6–4.7, as coefficients):**
+C_L,tot = C_L(α) + C_Lq (c̄/2V) q + C_Lδe δ_e,  C_D,tot = C_D(α) + C_Dq (c̄/2V) q + C_Dδe δ_e,
+C_Y,tot = C_Y0 + C_Yβ β + C_Yp (b/2V) p + C_Yr (b/2V) r + C_Yδa δ_a + C_Yδr δ_r (eq. 4.14 / the f_y row of 4.18).
+V = max(V_a, ε) in the rate terms, as in Module 1.
+
+**Our FLU form (the paper's eq. 10 structure with B&M's directions):**
+F_aero^B = q̄ S ( C_D,tot e_D + C_L,tot e_L + C_Y,tot e_y ),  with, in FLU body axes,
+e_D = (−cos α, 0, sin α) (drag: against the airflow, in the symmetry plane), e_L = (sin α, 0, cos α) (lift:
+perpendicular, "up"), e_y = (0, 1, 0) (side force along body y, left).
+Check against eqs. 4.18–4.19: x = −C_D cos α + C_L sin α = C_X ✓; z = C_D sin α + C_L cos α = −C_Z ✓ (z flips).
+The three direction vectors are the only FLU-specific geometry.
+
+**Implementation: the FRD sandwich (§1.3b), not the coefficient flips.** The code computes B&M's f_FRD verbatim from
+eqs. 4.18–4.19 (C_X, C_Y, C_Z with C_L(α), C_D(α) from 4.9–4.11) with ω_FRD = (p, −q, −r) and the printed numbers,
+then F_aero^B = (f_x, −f_y, −f_z). The FLU form and flip table below are the equivalent explanation and a cross-check.
+
+**FRD → FLU (same rule as §1.3b: a term flips if exactly one of (its axis, its variable) flips):**
+
+| Coefficient | Flips? | Why |
+|---|---|---|
+| C_L0, C_Lα, C_Lδe, C_Dp, C_Dδe, M, α₀, e | no | lift and drag are physical magnitudes; α, δ_e don't flip |
+| C_Lq, C_Dq | yes | q flips |
+| C_Y0, C_Yβ, C_Yp, C_Yδa, C_Yδr | yes | the y axis flips |
+| C_Yr | no | the axis and r both flip |
+
+**Values (repo set; the code uses the FRD numbers as printed; the FLU column is the equivalent set, a cross-check;
+source as in Part C.4b):**
+
+| | FRD (repo, used) | FLU (equivalent) |
+|---|---|---|
+| C_L0, C_Lα | 0.23, 5.61 | same |
+| C_Lq | 7.95 | −7.95 |
+| C_Lδe | 0.13 | same |
+| C_Dp, C_Dδe | 0.043, 0.0135 | same |
+| C_Dq | 0 | 0 |
+| M, α₀, e | 50, 0.47 rad, 0.9 | same |
+| C_Y0, C_Yp, C_Yr | 0, 0, 0 | 0, 0, 0 |
+| C_Yβ | −0.98 | +0.98 |
+| C_Yδa, C_Yδr | 0.075, 0.19 | −0.075, −0.19 |
+
+Sanity check (my reasoning): β > 0 means moving right (air from the right); the side force should oppose the
+sideslip, i.e. push left, which is +y in FLU: C_Yβ = +0.98 ✓.
+
+(Not used: the repo's C_D0, C_Dα (linear drag model, eq. 4.13) and the table's "ε = 0.16", which appears in no
+equation of the force model.)
+
+**Warp check:** σ rewrite as above (no NaN); `wp.sign(0) = 0`, so the flat-plate term vanishes at α = 0 ✓; a few
+exp, sin, cos per aircraft; no arrays inside.
+
+**Implementation status (2026-12-02):** `codes/sim/translational.py`: `lift_coeff` (eqs. 4.9–4.10, safe σ; tested
+on α ∈ [−178°, 178°] against the original formula in float64: max difference 7·10⁻⁶, no NaN), `drag_coeff`
+(eq. 4.11, AR = b²/S computed in place) and `aero_force(alpha, beta, V_a, qbar, omega_B, u, c, eps)` (sandwich:
+ω → FRD, eqs. 4.19 and 4.18 verbatim, F = (f_x, −f_y, −f_z)). `codes/sim/params.py`: `ForceCoeffs` holds the
+printed FRD numbers; `coeffs_from_dict(struct_type, values)` fills any coefficient struct from `AEROSONDE_FRD`
+unchanged (KeyError if a field is missing). The kernel calls `aero_force` after the u clamp, with the same `u_sat`
+as `aero_torque`. Checks: with ρ = 0, test B is bit-identical to the no-air run (wiring OK); with air on, the
+aircraft feel lift and drag (the free-fall/constant-thrust references no longer apply). **Not yet validated
+numerically or physically** (tests parked, `PROJECT_PLAN.md` §7.1b).
+
+FLU convention trap met while building R for the tests: in FLU, a positive rotation about body y (s, left) pitches
+the nose **down**, so "nose up by θ" is R = R_y(−θ), with R e₁ = (cos θ, 0, sin θ). Build test attitudes from
+their columns (c, s, n in world) and check R e₁, rather than trusting an angle.
 
 ---
 ---
 
 # Part C: Parameter data — Aerosonde UAV (sourcing status, 2026-11-30)
 
-Covers the "[ ] sourced from: ______" blanks in §1.2.1, §1.2.2, §1.2.3, §2.2 and §3.2. **Not yet filled in there**:
-first the set must be adopted (C.3) and converted FRD → FLU (C.4, issue 5).
+Covers the "[ ] sourced from: ______" blanks in §1.2.1, §1.2.2, §1.2.3, §2.2 and §3.2.
+
+> **Status (2026-12-02):** the **repo set is in use as the working placeholder** (C.4b for moments, §3.6 for forces,
+> §2.2 for I_B, m = 11 kg, ρ = 1.2682); formal adoption (C.3) still pending. FRD → FLU is handled by the FRD sandwich
+> (§1.3b), so the printed numbers are used unchanged (I_xz's FLU sign: §2.2). C.4 issues 1, 4 and 5 are resolved
+> (see there); issues 2 (δ_max, T_max), 3 (airframe vs. paper) and 6 (verify printed page) remain. The "Used in"
+> column of C.2 reflects 2026-11-30 and is outdated: all force rate/control terms and the stall parameters are now used.
 
 ## C.1 Sources found
 
@@ -503,7 +911,7 @@ C_Lα = 5.61; the book's 3.45 is unusually low. Caveat: no stated provenance in 
 1. **Module 3 has no C_L0.** Our polar is C_L = C_Lα α (paper's simplified form), but the Aerosonde is cambered:
    C_L0 = 0.23 (repo) / 0.28 (book). Dropping it shifts trim α by C_L0/C_Lα ≈ 2.3° (repo) / 4.6° (book) (my
    calculation). Module 3 should probably become C_L = C_L0 + C_Lα α (and C_D = C_D0 + k C_L² consistent with it).
-   [ ] To decide.
+   **Resolved 2026-12-02:** the B&M model (§3.6) includes C_L0.
 2. **Missing from both sources:**
    - **Deflection limits** δ_a,max, δ_e,max, δ_r,max — not in the table nor the repo parameter file
      (`control_parameters.py` holds only zero placeholders). [ ] Source elsewhere.
@@ -514,13 +922,51 @@ C_Lα = 5.61; the book's 3.45 is unusually low. Caveat: no stated provenance in 
    example later, mixing the paper's translational numbers with Aerosonde moment numbers would be inconsistent —
    ties into the parked "airframe choice" (PROJECT_PLAN §7.1).
 4. **Unused terms available.** Both sets include force rate/control terms (C_Lq, C_Lδe, C_Dδe, C_Yδa, C_Yδr …) and
-   stall-blending parameters (M, α0, ε) — exactly what the §3.3 fidelity FLAG asks for later.
-5. **FRD → FLU conversion pending** (parked, PROJECT_PLAN §7.1) — must be done before any value goes into §1–§3:
-   C_m, C_n rows flip sign (paper footnote 2), I_xz flips sign (§2.2, my derivation), and the signs of β, the rates
+   stall-blending parameters (M, α0, ε) — exactly what the §3.3 fidelity FLAG asks for later. **Resolved
+   2026-12-02:** all used by the B&M force model (§3.6), except the table's ε (in no equation).
+5. **FRD → FLU conversion** — **resolved 2026-12-02 by the FRD sandwich (§1.3b)**; the rule below remains the
+   explanation (and is on the professor list). Original text:
+   C_m, C_n rows flip sign (paper footnote 2), I_xz flips sign (§2.2, my derivation), and the signs of the rates
    (p, q, r) and the deflections (δ_a, δ_e, δ_r) must be checked against B&M's definitions.
+   **α and β need no flip** (derived 2026-12-01, §0.2): B&M's definitions coincide with the paper's eqs. 8–9.
+   Candidate general rule (our statement, to verify item by item): FLU = FRD with y and z reversed, so quantities
+   about or along x keep their sign (p, C_ℓ) and those about or along y or z flip (q, r, C_m, C_n); products such as
+   I_xz flip when they contain exactly one of y or z.
 6. **Book table extraction** — see C.1: verify the printed page once.
 
-## C.5 Next step (agreed 2026-11-30)
+## C.4b Values used in the code for Module 1 (2026-12-02, placeholder; force values in §3.6)
+
+**Source:** the repository set (working candidate, C.3), `mavsim_python/parameters/aerosonde_parameters.py` in
+https://github.com/randybeard/mavsim_public (shown as `byu-magicc/mavsim_public`, branch `main`); raw file:
+https://raw.githubusercontent.com/randybeard/mavsim_public/main/mavsim_python/parameters/aerosonde_parameters.py
+(values as read 2026-11-30, table C.2). The code stores the **FRD numbers as printed** and uses them unchanged via
+the FRD sandwich (§1.3b). The FLU column below is the **equivalent** set (what the coefficient flips would give),
+kept as a cross-check, not used by the code.
+
+| Coefficient | FRD (repo, used) | FLU (equivalent) | flipped? |
+|---|---|---|---|
+| C_ℓ0, C_ℓβ, C_ℓp | 0, −0.13, −0.51 | 0, −0.13, −0.51 | no |
+| C_ℓr | 0.25 | −0.25 | yes |
+| C_ℓδa, C_ℓδr | 0.17, 0.0024 | 0.17, 0.0024 | no |
+| C_m0, C_mα | 0.0135, −2.74 | −0.0135, +2.74 | yes |
+| C_mq | −38.21 | −38.21 | no |
+| C_mδe | −0.99 | +0.99 | yes |
+| C_n0, C_nβ, C_np | 0, 0.073, 0.069 | 0, −0.073, −0.069 | yes |
+| C_nr | −0.095 | −0.095 | no |
+| C_nδa, C_nδr | −0.011, −0.069 | +0.011, +0.069 | yes |
+| b, c̄, S | 2.8956 m, 0.18994 m, 0.55 m² | same | no (geometry) |
+
+**Physical sanity checks of the converted signs (my reasoning):** in FLU a positive pitching moment is nose-down, so
+C_mα = +2.74 means nose-up α produces a nose-down moment: statically stable, as it should be. A positive FLU yaw
+moment is nose-left; β > 0 means air coming from the right, and a stable aircraft yaws its nose into it (to the
+right), i.e. a negative moment: C_nβ = −0.073 ✓. Damping terms C_ℓp, C_mq, C_nr stay negative: each rate produces a
+moment opposing itself ✓.
+
+## C.5 Next step (agreed 2026-11-30) — mostly done by 2026-12-02
+
+Done: Modules 1–3 as Warp kernels with parameters from the repo set (`params.py`), FRD → FLU via the sandwich, C_L0
+included, air data / exp map / Taylor branch / renormalisation / free fall checked. **Next: the glide test C**
+(`PROJECT_PLAN.md` §7.1b). Original text:
 
 **Open-loop sanity tests, no tether, basics only:** Modules 1–3 as Warp kernels with parameters from a config,
 constant (or simple scheduled) T and u, f_ext = 0, w = 0. E.g. gliding with T = 0, constant-input climb or turn;

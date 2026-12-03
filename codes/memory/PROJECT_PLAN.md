@@ -196,13 +196,37 @@ Sources checked (2026-11-30): [Newton README](https://raw.githubusercontent.com/
 
 ### 7.1 Simulator: parked points (come back one at a time)
 Raised while specifying Modules 1–3 of `SIM_MODEL_NOTES.md`. Items already recorded inside the notes are only pointed to here.
-- **Already in the notes:** damping double-count (resolved: D_ω ω dropped, damping kept in C_passive; to confirm with the professor, §1.3); D_ω sign typo in the paper (§1.3); control-surface effects on forces (§3.3); FRD→FLU sign conversion when importing Beard & McLain data (Module 1 and §2.2); sourcing all numbers; the fuller Beard & McLain force model; the global integrator upgrade and the Δt study.
+- **Already in the notes:** damping double-count (resolved: D_ω ω dropped, damping kept in C_passive; to confirm with the professor, §1.3); D_ω sign typo in the paper (§1.3); the global integrator upgrade and the Δt study. **Resolved 2026-12-02:** control-surface effects on forces and the fuller Beard & McLain force model (full B&M implemented, `SIM_MODEL_NOTES.md` §3.6); FRD→FLU conversion (FRD sandwich, §1.3b; I_xz sign to confirm, §2.2); sourcing (repo Aerosonde set used as placeholder, Part C.4b; δ_max and T_max still unsourced).
+- **Integrator upgrade: priority raised (2026-12-02), waiting for the professor's input.** Measured in Module 2
+  (`SIM_MODEL_NOTES.md` §2.5): explicit Euler at Δt = 0.01 s gives up to 89° attitude error in 10 s for fast
+  tumbling. Parked until after the discussion: the energy/momentum checks in `main.py` ("chunk 36"), a high-accuracy
+  float64 reference (RK4, Δt/100) as the "A" for tumbling, a Δt = 0.001 comparison run, and the choice of remedy.
+  The code structure already supports a swap (modules return derivatives; only the kernel knows the scheme).
+- **float32 round-off accumulates linearly in long integrations** (for the integrator upgrade / Δt study). Found in Module 3 stage 2 validation (2026-12-01): adding the same increment dt·v to the position every step rounds the same way each time, so the error grows with the number of steps rather than averaging out (hover case: exactly zero acceleration in float32, yet 12 mm off after 1000 steps; an aircraft 4.5·10⁶ m away: 16.7 m, i.e. relative 4·10⁻⁶ ≈ 30× float32 precision). Consequence: a smaller Δt cuts Euler's error but can increase the round-off, so at some Δt the two meet. Small for now; revisit with the Δt study. Remedies if needed: positions relative to a nearby origin, float64 for position only, compensated (Kahan) summation.
+- **Aircraft–load coupling scheme (for the cable module; to discuss with the professor).** Two first-order options
+  (x = position and velocity; f_j = cable force on aircraft j):
+  - *Simultaneous (plain explicit Euler):* f_j = cable(x_j^k, x_L^k); aircraft and load both updated from step-k
+    forces. Matches the integrator validated in Module 3; aircraft and load feel each cable force at the same step.
+  - *Sequential / staggered (the user's chain):* aircraft updated with f_j from the previous step → cable force from
+    (x_j^{k+1}, x_L^k) → load updated → f_j stored for the next step. Mixed-time forces; the load feels each force
+    one step before the aircraft.
+  - Same memory and cost (the load state is stored in both). **Stability concern:** explicit Euler adds energy to an
+    undamped spring every step, so a stiff spring-damper cable may oscillate with growing amplitude unless Δt is
+    small or the damping is enough; staggered and semi-implicit schemes often behave better on springs. Decide with
+    the cable stiffness and damping in hand. (Raised 2026-12-01; `SIM_MODEL_NOTES.md` §0.3 currently describes the
+    simultaneous version.)
 - **Who supplies T(t) and u(t) in the forward simulator.** Open-loop inputs will drift or go unstable; what does a Stage-1 validation run mean without a controller? Possibly trim inputs and initial conditions from the inverse map.
 - **The tether in the forward direction.** The paper gives the tension magnitude and puts the path on a sphere. Forward, a constant force toward the anchor does not hold the cable length; with a real cable model, tension becomes an output. This is where f_ext (and τ_ext for off-CoM attachment) will come from.
 - **Airframe choice:** conventional tail vs. X8 flying wing. It changes the shape of u and of B_eff, and must be consistent across all modules and data sources.
 - **The paper gives no numbers** for I_B, D_ω, C_passive or B_eff (all its numerics are translational). Its Codeberg repo has not been checked yet.
-- **τ_prop and τ_ext models** (both set to 0 for now, Module 2).
-- **ε floor in the rate terms of C_passive** (`SIM_MODEL_NOTES.md` §1.2.2). C_ℓp (b/2V_a) p, C_mq (c̄/2V_a) q, etc. divide by V_a, but the ε floor is only applied to the dynamic pressure. q̃·(b/2V_a) stays finite, but the notes must state which V_a (floored or not) goes into that denominator, or it gives NaN as V_a → 0. (Raised 2026-11-30.)
+- **τ_prop and τ_ext models** (both set to 0 for now, Module 2; slots kept in `rotational_dynamics`). τ_prop is the
+  propeller's reaction torque on the airframe (paper eq. 13, τ_prop(u)), mainly about the roll axis. Sources: the
+  B&M book models it as T_p = −k_Tp (k_Ω δ_t)², but its Aerosonde table has k_Tp = 0 (no prop torque); the mavsim
+  repository computes the propeller torque Q_p from its C_Q fits (motor + propeller model). Since our T is a direct
+  input, a τ_prop model would have to be tied to T through such a propeller model.
+- ~~**ε floor in the rate terms of C_passive**~~ **Resolved 2026-12-02:** the rate terms' b/(2V) and c̄/(2V) use the
+  floored airspeed max(V_a, ε), the same one as in q̄, so they can't divide by zero. (The value of ε itself is a
+  separate parked item below.)
 - **Scaling and a GPU memory budget in the code.** The simulator must run unchanged from the local GTX 1650 (4 GiB) to cluster GPUs (multi-GPU/multi-node still to discuss). The memory budget must be **computed in the code**, not estimated by hand: bytes per environment for state arrays plus recording buffers (history of selected envs, decimated steps, on-GPU summaries), checked against `wp.get_device(device).total_memory` / `.free_memory` before allocating. N and the recording settings are then chosen from it. Habits from line one: device and N as parameters, state stays on the GPU, no per-step GPU→CPU copies (they force a sync), record on the GPU and copy once. (Raised 2026-11-30.)
 - **Launch overhead vs. GPU work.** Measured 2026-11-30 on the laptop (GTX 1650, Warp 1.19, CPU governor in performance mode), with a trivial explicit-Euler step kernel over N vec3 states, 1000 launches:
   - Queuing one `wp.launch` from Python: **~23 µs**, independent of N (it was ~100–130 µs in power-saving mode).
@@ -210,7 +234,39 @@ Raised while specifying Modules 1–3 of `SIM_MODEL_NOTES.md`. Items already rec
   - So below N ≈ 10⁵ (for this trivial kernel) the run is **launch-bound**: the GPU waits for Python. Real kernels (Modules 1–3) do more work per thread, so the crossover moves to smaller N. Our batch sizes may sit near it.
   - **These numbers are hardware-specific.** The cluster's CPU (launch overhead) and GPU (bandwidth, number of SMs) will move the crossover. Re-measure there and tune for the big hardware (batch size per GPU, the options below).
   - Options, decided once the real kernels exist: (1) **CUDA graph capture**, which removes most per-launch overhead (per-step values like k must then live in a GPU array); (2) **one fused kernel per step** for Modules 1–3, which also keeps intermediates in registers instead of global memory; (3) **several substeps per launch** (a loop inside the kernel). Architecture for (2)–(3): each module's physics is a `@wp.func` (an inlined device function, traceable to the notes), and kernels are thin wrappers that call them, so fusing or substepping never duplicates physics code.
-- **Parameter set adoption** (`SIM_MODEL_NOTES.md` Part C, C.3 and the C.4 issues). The repo Aerosonde set is the working candidate. The model is developed first, and the parameters are decided later. (Parked 2026-11-30.)
+- **Airspeed floor ε: find a realistic value.** The paper only says "small ε > 0" (after eq. 6). Placeholder in `codes/main.py`: ε = 1.0 m/s. It must be far below any real flight speed (stall speed of the chosen airframe), so it never touches normal flight, yet large enough to keep 1/V_a bounded. The kernel sets a per-aircraft `low_airspeed` flag when V_a < ε, reported as a warning after the run. (Raised 2026-12-01.)
+- **Parameter set adoption** (`SIM_MODEL_NOTES.md` Part C, C.3 and the C.4 issues). The repo Aerosonde set is the working candidate, **in use in the code since 2026-12-02** (moments, forces, I_B, m = 11 kg, ρ). The model is developed first, and the parameters are decided later. (Parked 2026-11-30.)
+
+### 7.1b Validation and testing (parked 2026-12-02; a proper test campaign is still to do)
+
+Done so far (in `codes/main.py`, switch `TEST = "A" | "B"`): Module 3 A/B/C (exact / float64 Euler / Warp), the
+(N_env, n_air) layout test, Module 2 test A (static R) and test B (exact principal-axis spins, RᵀR), ρ = 0
+regressions showing the Module 1 and the B&M force wiring change nothing without air, and the coefficient-flip →
+FRD-sandwich switch giving bit-identical torques. Unit check of `lift_coeff` against the original eq. 4.10 (no NaN).
+**With air on, nothing is validated yet.** **ρ = 0 is the knob to switch aerodynamics off**
+(q̄ = 0, so no aerodynamic torque, and later no aerodynamic force).
+
+Parked:
+- **NEXT (start here): test C, a gliding aircraft** (agreed 2026-12-02). One aircraft, full aerodynamics, T = 0,
+  δ = 0, starting wings level near cruise speed. A correct model settles into a steady glide: nose slightly down,
+  roughly constant airspeed, gently sinking (glide ratio of the order of L/D). Sign errors show up as obvious
+  nonsense (climbing without thrust, flipping over, divergence). Cheap sanity check of Modules 1–3 together before
+  the detailed C1/C2 tests. (Explicit Euler's accuracy limits apply, §8.1.)
+- **Move the validation out of `main.py` into `codes/tests/`**, one file per module/block, runnable after every change.
+- **Module 2:** energy/angular-momentum checks ("chunk 36"); a high-accuracy float64 reference (RK4, Δt/100) as
+  the "A" for tumbling (dry-run results in `SIM_MODEL_NOTES.md` §2.5); a perturbed intermediate-axis spin
+  (tennis-racket flip) against the known flip period; Δt studies. Depends on the integrator discussion (§8.1).
+- **Module 1, C1 (numbers):** a test kernel calls `aero_torque` with chosen inputs; compare with an independent numpy
+  path: convert the inputs to FRD, apply B&M's equations with the printed numbers, convert the moments back to FLU.
+  Checks the conversion function and the equations together.
+- **Module 1, C2 (signs/physics):** roll damping (an initial p decays), pitch stiffness (nose above the flow pitches
+  back and oscillates with damping), weathervane (sideslip → nose turns into the wind), elevator (+δ_e, trailing edge
+  down → nose down), and similar for aileron and rudder.
+- **Further tests (C3, C4, …)** as modules are added: stage 3 aerodynamic force, trim and steady flight, the
+  spherical-parallel validation case from the paper (`PROJECT_PLAN.md` §5.1).
+- **Comparison with the book's own simulator:** the companion mavsim code (Python; Matlab/Simulink versions may
+  exist, to check) at https://github.com/randybeard/mavsim_public. Same inputs and initial conditions, compare
+  trajectories (mind FRD/NED vs. our FLU/z-up).
 
 ### 7.2 Algorithms and search
 
@@ -228,6 +284,27 @@ Raised while specifying Modules 1–3 of `SIM_MODEL_NOTES.md`. Items already rec
 ---
 
 ## 8. Open questions
+
+### 8.1 To discuss with the professor (collected 2026-12-02; details at the pointers)
+- **MAJOR: explicit Euler is not accurate enough for fast rotation** (`SIM_MODEL_NOTES.md` §2.5). At Δt = 0.01 s,
+  a torque-free tumbling aircraft (‖ω‖ ≈ 3.7 rad/s) has 89° attitude error after 10 s and gains 19 % rotational
+  energy out of nothing (3.4° and 1.8 % at ‖ω‖ ≈ 1.4 rad/s). Not a bug: explicit Euler holds the rates constant over
+  a step and errors compound when the rates depend on the state. The same will affect translation once aerodynamics
+  make a depend on v and R. Options: smaller Δt (first order: ~10× better at Δt = 0.001, 10× cost), Lie-group RK4,
+  semi-implicit/symplectic schemes. Likely obligatory before trusting the simulator.
+- **Dropping D_ω ω^B from eq. 12**, since rate damping is already in C_passive (`SIM_MODEL_NOTES.md` §1.3); and the
+  paper's inconsistent sign of D_ω (Sec. II D_ω ⪯ 0 vs. Sec. III D_ω ⪰ 0).
+- **FRD→FLU sign conversion of B&M data.** The rule we followed for the moment model (`SIM_MODEL_NOTES.md` §1.3b):
+  in FLU, p stays and q, r flip; C_ℓ stays and C_m, C_n flip; α, β and the deflections stay (we keep B&M's physical
+  deflection definitions: elevator trailing edge down, rudder trailing edge left, δ_a = ½(left − right)); so a term
+  flips if exactly one of (its moment axis, its variable) flips. Resulting values: Part C, C.4b. Also **I_xz: B&M's
+  −J_xz entry becomes +0.1204 in FLU** (§2.2). α and β need no flip (§0.2). Parameter source: the mavsim repository,
+  https://github.com/randybeard/mavsim_public (`mavsim_python/parameters/aerosonde_parameters.py`).
+- **Aircraft–load coupling scheme**: simultaneous (explicit Euler) vs. sequential/staggered, and stability with a
+  stiff cable spring (§7.1).
+- **Force decomposition with the full B&M model**: B&M's stability-frame lift/drag and body-axis side force vs. the
+  paper's eq. 7 directions; they differ only for β ≠ 0 (paper's "Remark (Lift definition)"; `SIM_MODEL_NOTES.md`
+  §3.5).
 
 - Why periodic? In the paper it follows from defining λ on S¹. Would non-periodic transitions between orbits help, e.g. when switching repertoire modes?
 - ~~Which simulator (Isaac Lab/PhysX, Newton or pure Warp)?~~ Decided 2026-11-30: Warp, with Newton as the extension path (§5.4). Still open: whether Isaac Lab is used as the RL training framework.
