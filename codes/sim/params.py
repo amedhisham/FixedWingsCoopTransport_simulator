@@ -1,4 +1,5 @@
 import warp as wp
+import numpy as np
 
 
 # B&M aerodynamic moment model coefficients, FRD as printed (used via the FRD sandwich, SIM_MODEL_NOTES.md §1.3b).
@@ -27,6 +28,9 @@ class MomentCoeffs:
 
 # Aerosonde, FRD, as printed in the mavsim repository (aerosonde_parameters.py):
 # https://github.com/randybeard/mavsim_public
+# "da_max": 0.5, "de_max": 0.5, "dr_max": 0.5, "T_min": 0.0, "T_max": 1.0e6
+# the values above are dummy placeholders, not sourced from the repo, so I
+# just put any values to run the code
 AEROSONDE_FRD = {
     "Cl0": 0.0, "Cl_beta": -0.13, "Cl_p": -0.51, "Cl_r": 0.25, "Cl_da": 0.17, "Cl_dr": 0.0024,
     "Cm0": 0.0135, "Cm_alpha": -2.74, "Cm_q": -38.21, "Cm_de": -0.99,
@@ -35,6 +39,8 @@ AEROSONDE_FRD = {
     "CD_p": 0.043, "CD_q": 0.0, "CD_de": 0.0135,
     "M": 50.0, "alpha0": 0.47, "e": 0.9,
     "CY0": 0.0, "CY_beta": -0.98, "CY_p": 0.0, "CY_r": 0.0, "CY_da": 0.075, "CY_dr": 0.19,
+    "m": 11.0, "Jx": 0.8244, "Jy": 1.135, "Jz": 1.759, "Jxz": 0.1204,
+    "da_max": 0.5, "de_max": 0.5, "dr_max": 0.5, "T_min": 0.0, "T_max": 1.0e6,
 }
 
 
@@ -67,3 +73,12 @@ def coeffs_from_dict(struct_type, values):
     for name in struct_type.vars:
         setattr(c, name, values[name])
     return c
+
+# Inertia: B&M's J (FRD, as printed) -> I_B in FLU by the rigid-body transform T = diag(1, -1, -1)
+# (SIM_MODEL_NOTES.md §1.3b, §2.2). Returns numpy float64; the caller casts to wp.mat33.
+def inertia_FLU(values):
+    J_FRD = np.array([[values["Jx"],   0.0,          -values["Jxz"]],
+                      [0.0,            values["Jy"],  0.0          ],
+                      [-values["Jxz"], 0.0,           values["Jz"] ]])
+    T = np.diag([1.0, -1.0, -1.0])
+    return T @ J_FRD @ T.T

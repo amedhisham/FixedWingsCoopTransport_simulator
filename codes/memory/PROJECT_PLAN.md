@@ -248,7 +248,14 @@ Raised while specifying Modules 1–3 of `SIM_MODEL_NOTES.md`. Items already rec
   changing airframe (Aerosonde repo/book, the paper's Sec. V aircraft, X8, …) is one dict swap. To do: move m and
   I_B (J_x, J_y, J_z, J_xz; I_B⁻¹ computed from it) out of `main.py`, and the aircraft limits too (δ_max, T_min,
   T_max). Environment constants (g, ρ, wind) and numerics (Δt, ε) stay outside the dict.
+  ⚠ The limits are **dummy placeholders, not real numbers** (`SIM_MODEL_NOTES.md` C.4c; agenda item 8).
 - **Parameter set adoption** (`SIM_MODEL_NOTES.md` Part C, C.3 and the C.4 issues). The repo Aerosonde set is the working candidate, **in use in the code since 2026-12-02** (moments, forces, I_B, m = 11 kg, ρ). The model is developed first, and the parameters are decided later. (Parked 2026-11-30.)
+
+- **Optimisation candidates (noted 2026-12-07; negligible now, revisit when profiling):**
+  - `air_data` is called twice at state k: once inside `derivatives` (stage 1) and once more in `step` to log
+    α, β, V_a for plotting. Alternative: let `derivatives` also return α, β (one call). Kept separate for now so
+    `derivatives` stays the pure right-hand side. Possibly free already: `@wp.func` is inlined and the compiler may
+    remove the repeated work (`WARP_NOTES.md` §5), not checked.
 
 ### 7.1b Validation and testing (parked 2026-12-02; a proper test campaign is still to do)
 
@@ -260,7 +267,27 @@ FRD-sandwich switch giving bit-identical torques. Unit check of `lift_coeff` aga
 (q̄ = 0, so no aerodynamic torque, and later no aerodynamic force).
 
 Parked:
-- **NEXT (start here): test C, a gliding aircraft** (agreed 2026-12-02). One aircraft, full aerodynamics, T = 0,
+- **NEXT (start here, next session): test E, banking** (designed 2026-12-07, not yet typed). Needs time-varying
+  inputs first: host-side schedules `T_sched` (n_steps, N) and `u_sched` (n_steps, N, 3), uploaded in the launch loop
+  only when they change (`u.assign`, `T.assign`), and the plots read the schedules instead of constant inputs.
+  Setup: near-level trim as test D (V = 34.4 m/s, T = 18.4 N, nose at α_trim = 0.28° via `rot_y(-alpha_trim)`),
+  T_end = 30 s; aileron pulse from t = 1 s to 2 s, δ_a = 0, +0.05, −0.05, +0.10 rad for aircraft 0–3 (0 = straight
+  reference, 2 = mirror of 1: roll/β/yaw opposite, z and V_a identical). Expected (my estimates): roll rate
+  ≈ 0.4 rad/s during a 0.05 rad pulse (≈ 20° bank), right wing down for δ_a > 0; adverse yaw (C_nδa < 0) and β;
+  then a turn (χ̇ ≈ g tan φ / V ≈ 6°/s), nose drop, descent. Spiral mode likely unstable (classical criterion
+  C_ℓβ C_nr > C_ℓr C_nβ for stability, from memory: 0.012 < 0.018), so the bank may grow slowly into a spiral dive.
+  After test E: Newton for visualisation and collisions (§8.0 item 2a/2b), then the remaining qualitative tests
+  (stall, climb/descent with elevator).
+- **Test D, thrust levels: PASSES qualitatively (run 2026-12-07, `TEST = "D"`).** Level start at the glide speed,
+  T = 0, D/2, D, 2D (D ≈ 18.4 N, trim estimate). With the elevator fixed, thrust changes γ, not the speed: all four
+  keep V_a ≈ 34–35 m/s, γ goes from ≈ −10° to ≈ +10°, T = D holds altitude (≈ 5 m lost in 60 s); total energy falls
+  for T < D, is ≈ flat for T = D, rises for T = 2D. The small phugoid at T = D comes from the non-trim start (α = 0
+  vs. trim 0.28°). Thrust through the CoM and independent of airspeed (SIM_MODEL_NOTES §2.3). Not validation.
+- **Test C, a gliding aircraft: PASSES qualitatively (run 2026-12-07, `TEST = "C"` in `main.py`, RK4).** Four
+  aircraft from 20–40 m/s all settle into the same steady glide (decaying phugoid), close to a rough trim estimate
+  (C_m = 0, force balance: α ≈ 0.3°, γ ≈ −10°, V_a ≈ 34 m/s); total energy only decreases; lateral states stay
+  exactly 0. Qualitative only, not validation (no benchmark). It does not exercise the lateral dynamics at all.
+  Original plan (agreed 2026-12-02): One aircraft, full aerodynamics, T = 0,
   δ = 0, starting wings level near cruise speed. A correct model settles into a steady glide: nose slightly down,
   roughly constant airspeed, gently sinking (glide ratio of the order of L/D). Sign errors show up as obvious
   nonsense (climbing without thrust, flipping over, divergence). Cheap sanity check of Modules 1–3 together before
@@ -284,6 +311,26 @@ Parked:
 - **Comparison with the book's own simulator:** the companion mavsim code (Python; Matlab/Simulink versions may
   exist, to check) at https://github.com/randybeard/mavsim_public. Same inputs and initial conditions, compare
   trajectories (mind FRD/NED vs. our FLU/z-up).
+
+**Plotting for the qualitative tests (agreed 2026-12-07).** All against time. Recorded in the kernel during the run
+and plotted once at the end.
+- **Now:** acceleration v̇ and position/velocity (x, y, z); inputs (T, δ_a, δ_e, δ_r); angular acceleration ω̇ and
+  ω; orientation as ZYX Euler angles of R **in FLU** (roll about x, pitch about y with + = nose down, yaw about z
+  with + = nose left); α and β; airspeed V_a and ground speed ‖v‖ (equal while w = 0); flight path angle
+  γ = asin(v_z/‖v‖) and course χ = atan2(v_y, v_x) (where the aircraft moves, vs. where the nose points); energy
+  (kinetic, potential, total); 3D trajectory (not vs. time).
+- Kernel-side vs. host-side: quantities that need the aero model (α, β, V_a, v̇, ω̇) are logged **in the kernel**
+  from stage 1 of the RK4 step (= the values at state x_k, from the same code that drives the dynamics; no duplicate
+  aero model in numpy). Pure kinematics (speeds, γ, χ, Euler angles, energy) are computed on the host from the
+  logged p, v, R.
+- **To plot later (parked):** aerodynamic forces L, D, Y (wind frame) and L/D; aerodynamic moments τ_aero (needed in
+  the next tests, e.g. C2); load factor n = L/(m g) (= 1 in level flight, 1/cos φ in a level turn: a check for the
+  banking test); saturation flags (u, T clamped) and the low-airspeed flag.
+- **Combined plots, all aircraft of one environment (to plot later; they coordinate and carry a load together):**
+  one 3D figure with all trajectories (later with the load and the cables); inter-aircraft distances and relative
+  positions over time (formation geometry); later cable lengths/tensions, the load's position/attitude, and each
+  aircraft's offset from its reference trajectory.
+- **To do:** a display-convention parameter (FLU or FRD) for the plotted angles. For now FLU, as in the whole code.
 
 ### 7.2 Algorithms and search
 
@@ -321,12 +368,15 @@ Meeting material: `documentation/meeting_2026-12-03/` (`meeting.tex`/`.pdf`, `me
 Not reported back (assumed fine or not discussed): D_ω drop, force decomposition, airframe choice, τ_prop.
 
 **WORK AGENDA (next days, from 2026-12-03; order may change when the coupling document arrives):**
-1. **RK4 on SO(3).** Choose the variant (Lie-group RK4 / RKMK reusing `so3_exp`, or quaternion RK4 +
+1. **RK4 on SO(3).** **Implemented 2026-12-07** (RKMK4, `SIM_MODEL_NOTES.md` §2.6); not validated (no benchmark yet). Choose the variant (Lie-group RK4 / RKMK reusing `so3_exp`, or quaternion RK4 +
    normalisation), then implement RK4 for all states (p, v, R, ω) in the kernel. Re-run the tumbling comparison
    (`SIM_MODEL_NOTES.md` §2.5) to confirm the gain.
 2. **Newton, four separate pieces:**
    - a. *Rendering / visualisation:* use Newton's viewer to watch the aircraft (and later cables and load).
    - b. *Collisions:* contacts (ground, obstacles, aircraft–aircraft) from Newton.
+     **⚠ GROUND (2026-12-07): there is no ground in the sim yet.** Aircraft fly straight through z = 0 with no
+     warning. Until Newton's ground contact is in, keep tests high enough (glide test C starts at 1000 m, loses
+     ≈ 6 m/s). Must not be forgotten.
    - c. *Tether:* Newton's cable model (VBD or other) as the cable between carriers and load; it returns the
      tension (ties to item 6).
    - d. *Integration and runtime:* how our Warp kernels and Newton's solver step together, and measure the runtime
@@ -340,7 +390,10 @@ Not reported back (assumed fine or not discussed): D_ω drop, force decompositio
 6. **Coupling.** Rough direction already given (§8.0 item 5): carriers and payload updated at the same time level,
    their new states go into the Newton cable model, which returns the new tension for the next step; no mixed time
    levels. Refine when the professor's detailed document arrives.
-7. **Housekeeping:** move m, I_B and the limits (δ_max, T_min, T_max) into the airframe dict (§7.1).
+7. **Housekeeping:** **Done 2026-12-07** (`airframe` variable in `main.py`, `inertia_FLU` in `params.py`). Move m, I_B and the limits (δ_max, T_min, T_max) into the airframe dict (§7.1).
+8. **Source the dummy placeholders** (`SIM_MODEL_NOTES.md` C.4c): δ_a,max, δ_e,max, δ_r,max (0.5 rad), T_min (0 N),
+   T_max (10⁶ N) are invented, not real numbers. Source them with the airframe (ties to item 3: a benchmark airframe
+   would come with its own limits).
 
 ### 8.1 To discuss with the professor (collected 2026-12-02; discussed 2026-12-03, outcomes in §8.0)
 - **MAJOR: explicit Euler is not accurate enough for fast rotation** (`SIM_MODEL_NOTES.md` §2.5). At Δt = 0.01 s,

@@ -2,7 +2,9 @@ import numpy as np
 import warp as wp
 import warnings
 from sim.kernels import step
-from sim.params import AEROSONDE_FRD, MomentCoeffs, ForceCoeffs, coeffs_from_dict
+from sim.params import AEROSONDE_FRD, MomentCoeffs, ForceCoeffs, coeffs_from_dict, inertia_FLU
+import matplotlib.pyplot as plt
+import plotting
 
 wp.init()
 
@@ -12,26 +14,28 @@ N_env = 1
 n_air = 4
 N = N_env * n_air
 dt = 0.01
-T_end = 10.0
+T_end = 60.0
 n_steps = int(round(T_end / dt))
 g = 9.81
 
-m = 11.0
-T_min = 0.0
-T_max = 1.0e6
+# Airframe: every aircraft parameter comes from this one dict (PROJECT_PLAN §7.1). Swap it to change airframe.
+airframe = AEROSONDE_FRD
 
-rho = 1.2682
-eps = 1.0
+m = airframe["m"]
+T_min = airframe["T_min"]
+T_max = airframe["T_max"]
+delta_max = wp.vec3(airframe["da_max"], airframe["de_max"], airframe["dr_max"])
 
-I_B_np = np.array([[0.8244, 0.0,   0.1204],
-                   [0.0,    1.135, 0.0   ],
-                   [0.1204, 0.0,   1.759 ]])
+I_B_np = inertia_FLU(airframe)
 I_B = wp.mat33(I_B_np.astype(np.float32))
 I_B_inv = wp.mat33(np.linalg.inv(I_B_np).astype(np.float32))
 
-moment_coeffs = coeffs_from_dict(MomentCoeffs, AEROSONDE_FRD)
-force_coeffs = coeffs_from_dict(ForceCoeffs, AEROSONDE_FRD)
-delta_max = wp.vec3(0.5, 0.5, 0.5)
+moment_coeffs = coeffs_from_dict(MomentCoeffs, airframe)
+force_coeffs = coeffs_from_dict(ForceCoeffs, airframe)
+
+# Environment and numerics (not aircraft parameters, stay outside the dict)
+rho = 1.2682
+eps = 1.0
 
 p0_np = np.zeros((N, 3), dtype=np.float32)
 p0_np[:, 2] = 1000.0
@@ -49,17 +53,35 @@ def rot_y(phi):
 theta_up = np.radians([90.0, 30.0, 0.0, 0.0])
 R_np = np.stack([rot_y(-th) for th in theta_up]).astype(np.float32)
 
-TEST = "B"   # "A": static R (omega0 = 0) with the Module 3 thrust cases. "B": rotation tests, T = 0.
+TEST = "D"   # "A": static R, Module 3 thrust cases. "B": rotation tests, T = 0. "C": glide (PROJECT_PLAN §7.1b).
 
 if TEST == "A":
     T_np = np.array([m * g, 50.0, -50.0, 2.0e6], dtype=np.float32)
     omega0_np = np.zeros((N, 3), dtype=np.float32)
+elif TEST == "C":
+    # Glide: T = 0, delta = 0, wings level, nose along +x, no rotation; start speeds 20..40 m/s.
+    # A correct model settles every aircraft into the same steady glide, whatever the start speed.
+    T_np = np.zeros(N, dtype=np.float32)
+    omega0_np = np.zeros((N, 3), dtype=np.float32)
+    v0_np = np.zeros((N, 3), dtype=np.float32)
+    v0_np[:, 0] = np.linspace(20.0, 40.0, N)
+    R_np = np.stack([np.eye(3)] * N).astype(np.float32)
+elif TEST == "D":
+    # Thrust: same as the glide but level start at the glide speed, T = 0, D/2, D, 2D (D = drag in the steady glide,
+    # my trim estimate). Expect the same airspeed for all, and gamma from -10 deg (T = 0) to +10 deg (T = 2D).
+    D_glide = 18.4
+    T_np = np.array([0.0, 0.5, 1.0, 2.0], dtype=np.float32) * D_glide
+    omega0_np = np.zeros((N, 3), dtype=np.float32)
+    v0_np = np.zeros((N, 3), dtype=np.float32)
+    v0_np[:, 0] = 34.4
+    R_np = np.stack([np.eye(3)] * N).astype(np.float32)
 else:
     T_np = np.zeros(N, dtype=np.float32)
     omega0_np = np.array([[0.0, 2.0, 0.0],
                           [0.0, 0.5, 0.0],
                           [1.0, 0.5, -0.8],
                           [3.0, 1.0, 2.0]], dtype=np.float32)
+
     
 f_ext_np = np.zeros((N, 3), dtype=np.float32)
 w_np = np.zeros((N, 3), dtype=np.float32)
@@ -80,6 +102,12 @@ p_hist = wp.zeros((n_steps + 1, N_env, n_air), dtype=wp.vec3, device=device)
 v_hist = wp.zeros((n_steps + 1, N_env, n_air), dtype=wp.vec3, device=device)
 R_hist = wp.zeros((n_steps + 1, N_env, n_air), dtype=wp.mat33, device=device)
 omega_hist = wp.zeros((n_steps + 1, N_env, n_air), dtype=wp.vec3, device=device)
+acc_hist = wp.zeros((n_steps, N_env, n_air), dtype=wp.vec3, device=device)
+omega_dot_hist = wp.zeros((n_steps, N_env, n_air), dtype=wp.vec3, device=device)
+alpha_hist = wp.zeros((n_steps, N_env, n_air), dtype=float, device=device)
+beta_hist = wp.zeros((n_steps, N_env, n_air), dtype=float, device=device)
+V_a_hist = wp.zeros((n_steps, N_env, n_air), dtype=float, device=device)
+
 
 wp.copy(p_hist[0], p)
 wp.copy(v_hist[0], v)
@@ -90,8 +118,9 @@ for k in range(n_steps):
     wp.launch(
         step,
         dim=N_env,
-        inputs=[p, v, R, omega, T, u, f_ext, w, p_hist, v_hist, R_hist, omega_hist, low_airspeed,
-                k, dt, g, m, T_min, T_max, rho, eps, I_B, I_B_inv, moment_coeffs,force_coeffs, delta_max],
+                inputs=[p, v, R, omega, T, u, f_ext, w, p_hist, v_hist, R_hist, omega_hist,
+                acc_hist, omega_dot_hist, alpha_hist, beta_hist, V_a_hist, low_airspeed,
+                k, dt, g, m, T_min, T_max, rho, eps, I_B, I_B_inv, moment_coeffs, force_coeffs, delta_max],
         device=device,
     )
 
@@ -101,67 +130,38 @@ low_np = low_airspeed.numpy()
 if low_np.any():
     warnings.warn(f"Airspeed dropped below eps = {eps} m/s for aircraft {np.argwhere(low_np).tolist()}")
 
+# No ground in the sim yet (PROJECT_PLAN §8.0 item 2b): warn if any aircraft went below z = 0.
+z_min = p_hist.numpy()[..., 2].min(axis=0)   # lowest altitude per (env, aircraft) over the run
+below = np.argwhere(z_min < 0.0)
+if below.size:
+    warnings.warn(f"No ground in the sim: aircraft {below.tolist()} went below z = 0 "
+                  f"(lowest z = {z_min.min():.1f} m). Results after that point are meaningless.")
+
 # ============================================================
-# VALIDATION (stage 1): not part of the simulator.
-# A = exact solution, B = Euler in float64, C = Warp simulator.
-# Moves to a test file once the module is structured.
+# PLOTS (host side, one aircraft at a time): PROJECT_PLAN.md §7.1b
 # ============================================================
+plot_ids = [(0, 0), (0, 1), (0, 2), (0, 3)]   # (environment, aircraft) pairs to plot
 
-p_hist_np = p_hist.numpy().reshape(n_steps + 1, N, 3)
-v_hist_np = v_hist.numpy().reshape(n_steps + 1, N, 3)
+t = dt * np.arange(n_steps + 1)  # state samples
+t_d = t[:-1]                     # diagnostics and inputs (one per step)
 
-t = dt * np.arange(n_steps + 1)
+for e_plot, j_plot in plot_ids:
+    sel = lambda a: a.numpy()[:, e_plot, j_plot]
+    p_h, v_h, R_h, om_h = sel(p_hist), sel(v_hist), sel(R_hist), sel(omega_hist)
+    acc_h, omd_h = sel(acc_hist), sel(omega_dot_hist)
+    alpha_h, beta_h, Va_h = sel(alpha_hist), sel(beta_hist), sel(V_a_hist)
 
+    i_flat = e_plot * n_air + j_plot          # index into the flat host input arrays
+    T_h = np.full(n_steps, T_np[i_flat])      # inputs are constant for now
+    u_h = np.tile(u_np[i_flat], (n_steps, 1))
 
-p0 = p0_np.astype(np.float64)
-v0 = v0_np.astype(np.float64)
-e3 = np.array([0.0, 0.0, 1.0])
+    figs = [plotting.plot_translation(t, t_d, p_h, v_h, acc_h),
+            plotting.plot_rotation(t, t_d, R_h, om_h, omd_h),
+            plotting.plot_flight(t, t_d, v_h, alpha_h, beta_h, Va_h),
+            plotting.plot_inputs(t_d, T_h, u_h),
+            plotting.plot_energy(t, p_h, v_h, om_h, m, I_B_np, g),
+            plotting.plot_trajectory_3d(p_h)]
+    for f in figs:
+        f.suptitle(f"{f.get_suptitle()} | env {e_plot}, aircraft {j_plot}")
 
-T_sat_np = np.clip(T_np.astype(np.float64), T_min, T_max)
-nose = R_np[:, :, 0].astype(np.float64)
-a = -g * e3 + (T_sat_np / m)[:, None] * nose + f_ext_np.astype(np.float64) / m
-
-tt = t[:, None, None]
-
-p_exact = p0[None] + v0[None] * tt + 0.5 * a[None] * tt**2
-v_exact = v0[None] + a[None] * tt
-
-
-p_euler = np.zeros((n_steps + 1, N, 3))
-v_euler = np.zeros((n_steps + 1, N, 3))
-p_euler[0] = p0
-v_euler[0] = v0
-
-
-for k in range(n_steps):
-    v_euler[k + 1] = v_euler[k] + dt * a
-    p_euler[k + 1] = p_euler[k] + dt * v_euler[k]
-
-
-err_method = p_euler - p_exact
-err_arith = p_hist_np - p_euler
-
-predicted = -0.5 * dt * tt * a[None]
-
-R_hist_np = R_hist.numpy().reshape(n_steps + 1, N, 3, 3)
-
-
-print("B-A, max deviation from prediction [m]:", np.abs(err_method - predicted).max())
-print("B-A velocity, max abs [m/s]:", np.abs(v_euler - v_exact).max())
-print("C-B position, max abs per aircraft [m]:", np.abs(err_arith).max(axis=(0, 2)))
-omega_hist_np = omega_hist.numpy().reshape(n_steps + 1, N, 3)
-
-def exp_so3(phi):
-    th = np.linalg.norm(phi)
-    if th < 1e-12:
-        return np.eye(3)
-    K = np.array([[0.0, -phi[2], phi[1]], [phi[2], 0.0, -phi[0]], [-phi[1], phi[0], 0.0]]) / th
-    return np.eye(3) + np.sin(th) * K + (1.0 - np.cos(th)) * K @ K
-
-for i in [0, 1]:
-    R_exact = np.stack([R_np[i].astype(np.float64) @ exp_so3(tk * omega0_np[i].astype(np.float64)) for tk in t])
-    print(f"aircraft {i}: max |R - R_exact| =", np.abs(R_hist_np[:, i] - R_exact).max(),
-          " max |omega - omega0| =", np.abs(omega_hist_np[:, i] - omega0_np[i]).max())
-
-RtR = np.swapaxes(R_hist_np, -1, -2) @ R_hist_np
-print("max |R^T R - I| =", np.abs(RtR - np.eye(3)).max())
+plt.show()

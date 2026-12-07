@@ -7,14 +7,17 @@
   device function traceable to its equations here and testable on its own; the kernel chains them. (Why: launch
   overhead and memory bandwidth, see `PROJECT_PLAN.md` §7.1 and `WARP_NOTES.md` §4–5.)
 - **Modules return derivatives; only the kernel integrates.** `translational_dynamics` returns (ṗ, v̇),
-  `rotational_dynamics` returns ω̇; the kernel applies explicit Euler / Lie–Euler. An integrator upgrade (e.g. RK4)
-  then changes only the kernel.
+  `rotational_dynamics` returns ω̇; the kernel integrates. Since 2026-12-07: RK4 (p, v, ω) and RK4 on φ for R
+  (§2.6), via `derivatives` called at 4 stages; before that explicit Euler / Lie–Euler.
 - **Constants** are kernel arguments (scalars, `mat33`, `vec3`) or `@wp.struct`s (`MomentCoeffs`, `ForceCoeffs` in
   `codes/sim/params.py`, filled from the printed FRD numbers by `coeffs_from_dict`).
 - **Current per-aircraft order in the kernel (2026-12-02):** read state k (p, v, R, ω) → `air_data` (+ low-airspeed
   flag) → clamp u to ±δ_max → `aero_torque` (Module 1) and `aero_force` (Module 3 aero), both from the same air data
   and u_sat → `translational_dynamics`, `rotational_dynamics` → p, v, ω by explicit Euler, R by
   orthonormalise(R_k exp(Δt[ω_k]×)) → write state k+1 and histories.
+  **Since 2026-12-07 (RK4, §2.6):** clamp u once → 4 stages, each `derivatives` (air data → aero torque and force
+  → ṗ, v̇, ω̇) at the stage state + `phi_dot` → weighted averages → write state k+1 and histories. T, u, f_ext, w
+  are held constant over the step.
 - **Modules exchange data through value types, not `wp.array`s.** Within a step, results pass from one module to
   the next as function arguments and return values (`float`, `wp.vec3`, `wp.mat33`), which live in registers.
   E.g. τ_aero^B goes from Module 1 to Module 2 as a returned `vec3`, never written to a GPU array and read back.
@@ -23,7 +26,7 @@
   - **inputs** from outside the kernel: T, u, f_ext, w (and per-aircraft constants if ever needed);
   - **logging and diagnostics** we choose to keep: histories, flags, and intermediates such as α, β only if we want
     to record them.
-- **Euler timing rule:** every module evaluates its derivatives from the state at step k (p_k, v_k, R_k, ω_k).
+- **Euler timing rule** (with RK4: the same rule per stage, every module uses the stage state): every module evaluates its derivatives from the state at step k (p_k, v_k, R_k, ω_k).
   Shared quantities (air data) are computed once at the start of the step from that state, never carried over from
   the previous step's partial updates (e.g. v_{k+1} with R_k would be a state that never existed).
 
@@ -445,7 +448,8 @@ eqs. 24–25 are their inverses and are not used)
 - **Decision (for now): forward (explicit) Euler for all states** — simplest start, not the most accurate. The R
   update above is the same scheme on SO(3) ("Lie–Euler"): it uses only ω_k, held constant over the step, and is
   first-order like the ω update. Upgrading later (e.g. RK4) means upgrading all states together, with a rotation-group
-  version for R. **⚠ Measured to be inaccurate for fast rotation (§2.5); upgrade pending the professor discussion.**
+  version for R. **⚠ Measured to be inaccurate for fast rotation (§2.5).** **Superseded 2026-12-07: RK4 for all
+  states, §2.6.**
 
 **Output**
 
@@ -492,6 +496,10 @@ do. **[ ] To confirm with professor** (with the general FRD→FLU rule, Part C i
 ### 2.3 Modelling assumptions — τ_prop = 0, τ_ext = 0 (for now)
 
 - τ_prop^B: propeller reaction torque (paper eq. 13, τ_prop(u)). Set to 0; model later.
+- Thrust line through the CoM (noted 2026-12-07): thrust T R e₁ acts at the CoM, so it adds no moment. A real
+  propeller sits at an offset h above/below the CoM, giving a pitching moment ≈ h T (motor below the CoM → nose up),
+  so throttle would also shift the trim α and the speed. Ignored until the basic physics is confirmed.
+- Thrust independent of airspeed (no propeller model): T is commanded directly. Ignored for now, same reason.
 - τ_ext^B: external moment. 0 for a tether attached at the CoM (paper's setup). If attached at r^B off the CoM:
   τ_ext^B = r^B × Rᵀ f_ext^W (paper, after eq. 3). Model later.
 
@@ -565,14 +573,195 @@ Dzhanibekov effect): a small disturbance grows as δ̈ = Ω² (I₂ − I₁)(I�
 periodically. The test spins stayed clean only because their x, z components are exactly zero. A perturbed spin with
 the known flip period is a good future test of the gyroscopic term.
 
-**Decision (professor, 2026-12-03): RK4 is the standard integrator.** Still to choose: the SO(3) variant
-(Lie-group RK4 / RKMK reusing `so3_exp`, or quaternion RK4 + normalisation) and how it fits with Newton (cables,
-collisions), which will also be used (`PROJECT_PLAN.md` §8.0).
+**Decision (professor, 2026-12-03): RK4 is the standard integrator.** SO(3) variant chosen 2026-12-07: RKMK4
+with Forster's right Jacobian, full derivation in §2.6. Still open: how it fits with Newton (cables, collisions),
+which will also be used (`PROJECT_PLAN.md` §8.0).
 
 **Consequence (2026-12-02, before the decision):** the integrator choice and Δt must be settled before the simulator is trusted (PROJECT_PLAN §7.1
 and §8.1, to discuss with the professor). Parked until then: chunk 36 (energy/momentum checks in the code), the
 high-accuracy reference as the "A" for tumbling (dry runs done, see the extended table above), and the remedies (smaller Δt, Lie-group RK4,
 semi-implicit/symplectic schemes).
+
+### 2.6 RK4 on SO(3): RKMK4 (decided and implemented 2026-12-07; not validated)
+
+**Sources.** [F] C. Forster, L. Carlone, F. Dellaert, D. Scaramuzza, "On-Manifold Preintegration for Real-Time
+Visual–Inertial Odometry," IEEE Trans. Robotics 33(1), 1–21, 2017: J_r and the Exp identity in point 3. Classical
+RK4 (any textbook). Rodrigues (§2.1). Everything else below is derived here; own steps are marked.
+
+**In short.** It is normal RK4 with one twist. Lie–Euler holds ω constant:
+
+  R_{k+1} = R_k exp(Δt [ω_k]×)
+
+RK4 uses the same formula with an **effective ω** for the step, a weighted average of stage rates φ̇_i:
+
+  R_{k+1} = R_k exp(Δt [φ̇_avg]×),   φ̇_avg = (1/6)(φ̇₁ + 2φ̇₂ + 2φ̇₃ + φ̇₄)
+
+The twist: the stage rates are not simply ω_i. They are φ̇_i = J_r(φ_i)⁻¹ ω_i (Forster, point 3); only at the
+start of the step (φ = 0) is φ̇ = ω. Rodrigues builds the stage attitudes R_i and the final R_{k+1}.
+
+**0. Starting point.** Attitude kinematics (eq. 1), ω in the body frame:
+
+  Ṙ = R [ω]×
+
+So far we integrate it with Lie–Euler (§2.1), which holds ω constant over the step:
+
+  R_{k+1} = R_k exp(Δt [ω_k]×)
+
+This is first order, like p_{k+1} = p_k + Δt v_k. Goal: the RK4 version.
+
+**1. The problem.** Classical RK4 ends with a weighted sum of slopes:
+
+  x_{k+1} = x_k + (Δt/6)(K₁ + 2K₂ + 2K₃ + K₄)
+
+This works for p, v, ω (vectors). It does not work for R: a sum of rotation matrices is not a rotation, so R
+would leave SO(3), the same problem as plain Euler (§2.1).
+
+**2. The idea.** Within one step, write the attitude as the start-of-step attitude R_k followed by one extra
+rotation (any rotation from R_k to R(t) can be written this way):
+
+  R(t) = R_k exp([φ(t)]×),   φ(t_k) = 0
+
+**φ is the rotation vector** of that extra rotation, the rotation accumulated since t_k:
+- its direction is the rotation axis, in the body frame at t_k;
+- its length θ = ‖φ‖ is the rotation angle;
+- exp([φ]×) is the rotation by θ about φ/θ (Rodrigues, §2.1).
+
+φ plays the role that ∫ ṗ dt plays for p:
+
+| | p | R |
+|---|---|---|
+| exact | p_{k+1} = p_k + ∫ ṗ dt | R_{k+1} = R_k exp([φ_{k+1}]×),   φ_{k+1} = ∫ φ̇ dt |
+
+So the question is: what is φ_{k+1}?
+
+**The natural guess φ_{k+1} = ∫ ω dt is wrong** in general; it holds only if ω keeps a fixed direction over the
+step. Example (computed): rotate at π/2 rad/s about body x for 1 s, then about body y for 1 s.
+∫ ω dt = (90°, 90°, 0), i.e. 127° about (1, 1, 0)/√2. The actual result R_k exp([π/2 e_x]×) exp([π/2 e_y]×) is
+120° about (1, 1, 1)/√3. Rotations don't commute, so rates can't simply be summed. Hence RK4 is applied to φ,
+and it needs φ̇ (point 3), not ω.
+
+φ is an ordinary 3-vector, so classical RK4 can integrate it; R is only ever updated through exp, so it stays on
+SO(3). φ restarts at 0 every step.
+
+**3. The ODE for φ (derivation; the identity and J_r are from [F], the steps are ours).**
+
+[F] (their Exp(φ) is our exp([φ]×)), for a small increment δφ, to first order in δφ:
+
+  exp([φ + δφ]×) ≈ exp([φ]×) exp([J_r(φ) δφ]×)
+
+  J_r(φ) = I − a(θ)[φ]× + b(θ)[φ]×²,   a(θ) = (1 − cos θ)/θ²,   b(θ) = (θ − sin θ)/θ³,   θ = ‖φ‖
+
+Step 1: over a short time dt, φ(t + dt) = φ + φ̇ dt, so with δφ = φ̇ dt:
+
+  R(t + dt) = R_k exp([φ + φ̇ dt]×) ≈ R_k exp([φ]×) exp([J_r(φ) φ̇ dt]×) = R(t) exp([J_r(φ) φ̇ dt]×)
+
+Here φ̇ dt is the small change of φ over dt (the δφ of [F]); it is not equated to φ̇ anywhere.
+
+Step 2: turn "R after a small dt" into "the derivative of R". The function being differentiated is R, with the
+definition of the derivative:
+
+  Ṙ = lim_{dt→0} (R(t + dt) − R(t)) / dt
+
+To subtract R(t), R(t + dt) from Step 1 must be written out. Let w = J_r(φ) φ̇ (a vector, fixed at time t, so
+Step 1 reads R(t + dt) = R(t) exp([w dt]×)). Expand the exponential (its series):
+
+  exp([w dt]×) = I + dt [w]× + ½ dt² [w]×² + … = I + dt [w]× + O(dt²)
+
+so
+
+  R(t + dt) = R(t) exp([w dt]×) = R(t) (I + dt [J_r(φ) φ̇]× + O(dt²))
+
+  ⇒ R(t + dt) − R(t) = dt R(t) [J_r(φ) φ̇]× + O(dt²)
+
+Divide by dt (this is where the dt goes; φ̇ dt is not replaced by φ̇):
+
+  (R(t + dt) − R(t)) / dt = R(t) [J_r(φ) φ̇]× + O(dt)
+
+and let dt → 0; the left side is the definition of Ṙ:
+
+  Ṙ = R [J_r(φ) φ̇]×
+
+Step 3: compare with the kinematics Ṙ = R [ω]× (point 0):
+
+  R [J_r(φ) φ̇]× = R [ω]×
+
+Multiply on the left by Rᵀ (R is orthogonal): [J_r(φ) φ̇]× = [ω]×. The map x ↦ [x]× is one-to-one, so:
+
+  ω = J_r(φ) φ̇   ⇒   **φ̇ = J_r(φ)⁻¹ ω**
+
+Check: J_r(0) = I, so φ̇ = ω at the start of the step. Away from φ = 0, φ̇ ≠ ω: this is the correction the
+naive guess ∫ ω dt misses.
+
+**4. The inverse.** J_r from [F], inverted numerically (3×3, `wp.inverse`). (J_r ≈ I for the small φ of one
+step, so this is well conditioned.)
+
+**5. Small-θ branch (own expansion, same pattern as Rodrigues in §2.1).** a and b are 0/0 at θ = 0, so for
+θ < 10⁻²:
+
+  a(θ) ≈ 1/2 − θ²/24 + θ⁴/720,   b(θ) ≈ 1/6 − θ²/120 + θ⁴/5040
+
+(a is the same series as B in §2.1. b: θ − sin θ = θ³/6 − θ⁵/120 + θ⁷/5040, divided by θ³.)
+
+**Implemented form above θ_s (2026-12-07, standard identity, not from [F]):** a is computed as
+a(θ) = 2 (sin(θ/2) / θ)², using 1 − cos θ = 2 sin²(θ/2), the same line as B in `so3_exp` (§2.1): in float32,
+1 − cos θ subtracts two nearly equal numbers just above θ_s and loses digits; the sine form has no subtraction.
+b keeps (θ − sin θ)/θ³: it also loses some digits just above θ_s (≈ 0.4 % relative at θ = 10⁻², my estimate), but
+its term b[φ]×² is ≈ 10⁻⁴ smaller than I there, so the effect on J_r is below float32 precision.
+Implementation: `phi_dot(phi, omega)` in `codes/sim/rotational.py` returns J_r(φ)⁻¹ ω.
+
+**6. Euler and RK4 on φ.**
+
+| | p | R |
+|---|---|---|
+| Euler | p_k + Δt v_k | R_k exp([Δt ω_k]×) |
+| RK4 | p_k + (Δt/6)(v₁ + 2v₂ + 2v₃ + v₄) | R_k exp([(Δt/6)(φ̇₁ + 2φ̇₂ + 2φ̇₃ + φ̇₄)]×) |
+
+**Lie–Euler is Euler applied to the φ-ODE:** Euler uses only the slope at φ = 0, where φ̇ = J_r(0)⁻¹ω_k = ω_k.
+That is why J_r never appeared before. RK4 also uses slopes at φ ≠ 0, where J_r ≠ I.
+
+Notation: φ̇_i means φ̇ evaluated at the stage-i values; ω_i is the stage-i value of ω, an input here (from ω's
+own RK4, see below).
+
+**Computing φ̇_i** at stage i, given φ_i and ω_i:
+1. θ_i = ‖φ_i‖
+2. a, b: if θ_i < 10⁻², the Taylor branch (point 5); else a = (1 − cos θ_i)/θ_i², b = (θ_i − sin θ_i)/θ_i³
+3. J_r(φ_i) = I − a [φ_i]× + b [φ_i]×²
+4. φ̇_i = J_r(φ_i)⁻¹ ω_i
+
+**Stages for R:**
+
+| i | φ_i | R_i | φ̇_i |
+|---|---|---|---|
+| 1 | 0 | R_k | ω₁ (= ω_k) |
+| 2 | ½Δt φ̇₁ | R_k exp([φ₂]×) | J_r(φ₂)⁻¹ ω₂ |
+| 3 | ½Δt φ̇₂ | R_k exp([φ₃]×) | J_r(φ₃)⁻¹ ω₃ |
+| 4 | Δt φ̇₃ | R_k exp([φ₄]×) | J_r(φ₄)⁻¹ ω₄ |
+
+Each φ_i is a step from 0 using the previous slope, exactly like y_k + c_i Δt k_{i−1} in classical RK4
+(c = 0, ½, ½, 1). These are Euler guesses, not exact values; the accuracy comes from the weighted average.
+**Stage 2 is simply a half Lie–Euler step:** φ₂ = ½Δt ω_k, R₂ = R_k exp([½Δt ω_k]×). From stage 3 on,
+J_r ≠ I.
+
+**End of step:**
+
+  φ_{k+1} = (Δt/6)(φ̇₁ + 2φ̇₂ + 2φ̇₃ + φ̇₄) = Δt φ̇_avg
+
+  R_{k+1} = orthonormalise(R_k exp([φ_{k+1}]×))   (Gram–Schmidt, §2.1)
+
+Every φ, inside the step and at the end, is "rate × time" with the rate held constant over that stretch:
+φ_i = c_i Δt φ̇_{i−1} (c = 0, ½, ½, 1) for the stages, φ_{k+1} = Δt φ̇_avg at the end. Euler is the special
+case φ̇_avg = ω_k.
+
+**The other states.** p, v, ω use classical RK4, each with its own derivative: stage values
+x_i = x_k + c_i Δt ẋ_{i−1}, end x_{k+1} = x_k + (Δt/6)(ẋ₁ + 2ẋ₂ + 2ẋ₃ + ẋ₄), with ṗ = v, v̇ from Module 3,
+ω̇ from eq. 3. At every stage, air data, forces and moments are evaluated at (p_i, v_i, R_i, ω_i).
+
+**7. Flags.**
+- The Taylor branch is our own expansion (point 5).
+- Controls u = (T, δ) are held constant over the step.
+- External forces (cable, Newton): evaluated per stage or held over the step? Open; ties into the coupling scheme
+  (professor's document pending, `PROJECT_PLAN.md` §8.0).
+- The 4th-order accuracy is expected, not yet shown: check with the tumbling test (§2.5) once implemented.
 
 ---
 ---
@@ -654,7 +843,7 @@ f∥/f⊥ split, trajectory frame, solving for T and α — is **not needed**: T
 
 9. Loop: from (p_k, v_k, R_k) → v̇_k (step 7), ṗ_k = v_k (step 8) → integrate → (p_{k+1}, v_{k+1}) → next step.
 
-**Discretisation** — forward (explicit) Euler, same decision as Module 2:
+**Discretisation** — forward (explicit) Euler, same decision as Module 2 (**superseded 2026-12-07: RK4, §2.6**):
 
    v_{k+1}^W = v_k^W + Δt · v̇_k^W
    p_{k+1}^W = p_k^W + Δt · v_k^W
@@ -752,13 +941,17 @@ Moot since §3.6: C_Yβ is used in FRD via the sandwich (§1.3b).
   `orthonormalise` (§2.1).
 - `codes/sim/params.py`: `MomentCoeffs`, `ForceCoeffs` (`@wp.struct`, FRD numbers as printed), `AEROSONDE_FRD` (one
   dict, repo values), `coeffs_from_dict(struct_type, values)`.
-- `codes/sim/kernels.py`: the single `step` kernel, per-aircraft order as in §0.1. **Explicit Euler lives only here.**
+- `codes/sim/kernels.py`: the single `step` kernel, per-aircraft order as in §0.1. **The integrator (RK4 since 2026-12-07) lives only here**, plus the
+  `derivatives` func (the right-hand side, called once per stage).
   Kernel arguments, in order: state p, v, R, ω; inputs T, u, f_ext, w; recording p_hist, v_hist, R_hist, omega_hist;
   diagnostics low_airspeed; scalars k, dt, g, m, T_min, T_max, ρ, ε; I_B, I_B⁻¹; moment_coeffs, force_coeffs;
   delta_max.
-- `codes/main.py`: the run script: host-side arrays (inputs and test cases), placeholders (m = 11 kg, ρ = 1.2682,
-  ε = 1 m/s, T_min = 0, T_max = 10⁶ N, δ_max = 0.5 rad, I_B as in §2.2), launch loop, low-airspeed warning, and the
-  validation (switch `TEST = "A" | "B"`; ρ = 0 switches aerodynamics off). Validation to move to `codes/tests/`.
+- `codes/main.py`: the run script: host-side arrays (inputs and test cases), launch loop, low-airspeed warning;
+  switch `TEST = "A" | "B"` for the initial conditions; ρ = 0 switches aerodynamics off. **Since 2026-12-07:** all
+  aircraft parameters (m, I_B, δ_max, T_min, T_max) come from one variable `airframe = AEROSONDE_FRD` (dict swap =
+  airframe swap); I_B is built by `inertia_FLU` (`params.py`) from B&M's FRD J's with T = diag(1, −1, −1), identical
+  to the earlier hand-typed matrix. Outside the dict: g, ρ = 1.2682, ε = 1 m/s, Δt. The old Euler validation block
+  was removed (it checked Euler-specific errors); proper tests to come (`PROJECT_PLAN.md` §8.0, items 3–4).
 
 Restructuring check: after moving the code into `sim/`, the validation output was identical to before.
 
@@ -999,6 +1192,22 @@ C_mα = +2.74 means nose-up α produces a nose-down moment: statically stable, a
 moment is nose-left; β > 0 means air coming from the right, and a stable aircraft yaws its nose into it (to the
 right), i.e. a negative moment: C_nβ = −0.073 ✓. Damping terms C_ℓp, C_mq, C_nr stay negative: each rate produces a
 moment opposing itself ✓.
+
+## C.4c ⚠ DUMMY PLACEHOLDERS: not real numbers (listed 2026-12-07)
+
+These values are **invented**, with no source, only so that the code runs (the clamps need a value). They live in
+the airframe dict `AEROSONDE_FRD` (`codes/sim/params.py`) under a "DUMMY PLACEHOLDERS" comment. **Replace before any
+result is trusted.** To source: `PROJECT_PLAN.md` §8.0, agenda item 8.
+
+| Value | Dummy | Used for | Where a real value could come from |
+|---|---|---|---|
+| δ_a,max, δ_e,max, δ_r,max | 0.5 rad each | clamp of u (Module 1 and 3 control terms) | airframe data / benchmark (C.4 issue 2); typical ±20–30° |
+| T_min | 0 N | thrust clamp (no reverse thrust: physically sensible, but not sourced) | airframe / propulsion data |
+| T_max | 10⁶ N | thrust clamp (effectively no upper limit) | motor + propeller data (C.4 issue 2) |
+
+Not dummies, for contrast: m, J_x, J_y, J_z, J_xz and all aerodynamic coefficients/geometry are **real, sourced**
+numbers (B&M / mavsim Aerosonde), only the airframe choice is provisional (C.3, issue 3). ε = 1 m/s is a numerical
+placeholder (§0.2), not an aircraft number, and stays outside the dict.
 
 ## C.5 Next step (agreed 2026-11-30) — mostly done by 2026-12-02
 

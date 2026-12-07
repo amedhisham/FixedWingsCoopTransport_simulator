@@ -50,6 +50,22 @@ def so3_exp(phi: wp.vec3):
         B = 2.0 * h * h
     return wp.identity(n=3, dtype=float) + A * Omega + B * (Omega @ Omega)
 
+# RK4 on SO(3): SIM_MODEL_NOTES.md §2.6 (points 3-5).
+# phi_dot: rate of the rotation vector phi, phi_dot = J_r(phi)^-1 omega.
+# J_r from Forster et al. 2017; inverted numerically. Taylor series below theta = 1e-2.
+@wp.func
+def phi_dot(phi: wp.vec3, omega: wp.vec3):
+    theta = wp.length(phi)
+    t2 = theta * theta
+    Phi = wp.skew(phi)
+    a = 0.5 - t2 / 24.0 + t2 * t2 / 720.0
+    b = 1.0 / 6.0 - t2 / 120.0 + t2 * t2 / 5040.0
+    if theta >= 1.0e-2:
+        h = wp.sin(0.5 * theta) / theta
+        a = 2.0 * h * h
+        b = (theta - wp.sin(theta)) / (t2 * theta)
+    J_r = wp.identity(n=3, dtype=float) - a * Phi + b * (Phi @ Phi)
+    return wp.inverse(J_r) @ omega
 
 # orthonormalise: Gram-Schmidt on the columns (c, s, n), to remove round-off drift from SO(3).
 @wp.func
