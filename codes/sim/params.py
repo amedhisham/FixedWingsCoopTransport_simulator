@@ -43,6 +43,16 @@ AEROSONDE_FRD = {
     "da_max": 0.5, "de_max": 0.5, "dr_max": 0.5, "T_min": 0.0, "T_max": 1.0e6,
 }
 
+# Aircraft geometry as boxes (centre, half-extents) in body FLU axes, origin at the CoM: nose = +x, left wing = +y,
+# up = +z. Used for collision detection (SIM_MODEL_NOTES.md §0.4) AND the replay mesh: one source for both.
+# Span 2.9 m and chord 0.19 m from the Aerosonde (b, c_bar); fuselage and tail sizes are rough (§0.4 point 3).
+AIRCRAFT_PARTS = [
+    ((0.10, 0.0, 0.0),  (0.85, 0.06, 0.06)),    # fuselage, 1.7 m long
+    ((0.0, 0.0, 0.03),  (0.095, 1.45, 0.01)),   # wing, 2.9 m span, 0.19 m chord, slightly above the fuselage axis
+    ((-0.70, 0.0, 0.0), (0.08, 0.35, 0.008)),   # horizontal tail, 0.7 m span
+    ((-0.70, 0.0, 0.12), (0.08, 0.008, 0.12)),  # vertical tail, sticks up (+z): shows which way is up
+]
+
 
 # B&M aerodynamic force model coefficients, FRD as printed (used via the FRD sandwich, SIM_MODEL_NOTES.md §3.6).
 @wp.struct

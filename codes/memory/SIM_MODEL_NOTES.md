@@ -116,6 +116,101 @@ and sets the flag.
   types. The arrays become (N, n) and the kernel becomes per-environment when the cable and load arrive (build
   stage 2 in `PROJECT_PLAN.md` §5.1: n aircraft + point-mass load).
 
+## 0.4 Collision detection (decided 2026-12-08; code typed 2026-12-08, NOT yet run/tested)
+
+**Status (2026-12-08, end of day):** code in `codes/sim/collisions.py` (`build_collision_model`, `sync_poses_kernel`,
+`record_contact`, `crash_kernel`), freeze block in `step` (`sim/kernels.py`, new arg `done` after `low_airspeed`),
+`AIRCRAFT_PARTS` moved to `sim/params.py` (meshes.py imports it), wiring in `main.py` (chunk 5: `check_collisions(k_state)`
+before the loop with 0 and after each step with k + 1; end-of-run summary). **Next session:** (1) **go through the
+crash-kernel design again with the user** (they typed it but did not fully follow it): the timing (contacts describe
+state k + 1, so records use the state index; `near_miss_hist` has n_steps + 1 rows), one thread per contact applied to
+each aircraft involved, skipping environments frozen at an EARLIER check (`env_crash_step[e] < k_state`, so parallel
+contacts of the same check still record), atomic_min for near misses, arbitrary reason if ground and aircraft hit in
+the same step; (2) test: glide test C from 100 m → ground crash at t ≈ 15–17 s; (3) crash markings in the plots
+(point 1); (4) measure collide() runtime (point 6); (5) update §3.5 code layout (kernel argument order).
+Prototype check (2026-12-08): Newton + our d formula gave exactly −0.0100 and +0.0900 m for known poses; 4 contacts per
+box resting on the plane.
+
+**1. Goal and decision (2026-12-08).** Detect collisions; do not simulate contact physics. When a body touches the
+ground or another body, the simulator flags it and **ends that environment**: `crashed[e, j]` (which aircraft), the
+crash time, `done[e] = 1`, a reason code. From the next step the environment is frozen (not integrated; its histories
+keep the frozen state); other environments continue. Resetting a done environment is up to whoever drives the
+episodes (RL or a test script); the simulator only reports. Not handled on the RL side.
+Histories after a crash: the pose (p, R) stays frozen (the wreck stays visible where it crashed); v, ω and the
+per-step diagnostics (v̇, ω̇, α, β, V_a) are NaN (not defined after a crash), so plots stop at the crash. The live state
+arrays keep their last values. **Plots must make the crash unmistakable** (a frozen p alone could be misread): red
+dashed line at the crash time in every panel, red shading after it, the reason in the label, a red ✕ at the crash
+point in the 3D trajectory. Parked (visualization): the crashed aircraft turns red in the replay.
+
+**2. Architecture: Newton as a collision detector.** Newton's `CollisionPipeline` (newton 1.8.0) is used for
+detection only; its solvers are not used for the aircraft.
+- Built once before the run (a Newton `Model`): one **kinematic** body per aircraft (`add_body(is_kinematic=True)`:
+  Newton never moves it, we set its pose), with collision shapes (point 3); one Newton **world** per environment
+  (`begin_world` / `end_world`), so bodies in different environments are never checked against each other; a
+  **ground plane** at z = 0 added outside all worlds (shared, checked against every world). Kinematic–static and
+  kinematic–kinematic pairs are checked (`include_static_kinematic_pairs`, default on).
+- Per step, in order:
+  1. our `step` kernel (RK4) → p, R; frozen environments skipped;
+  2. sync kernel → Newton `state.body_q` = (p, quat(R)) for each aircraft body;
+  3. `pipeline.collide(state, contacts)` → contacts (touching or near shape pairs);
+  4. our crash kernel → separation d per contact (point 4); d ≤ 0 → `crashed`, `done`, reason.
+- Later (agenda 2c, item 6): the **load** gets its own dynamics in our kernel (like the aircraft) and enters Newton
+  as another kinematic body with a collision shape. Only the **cable** is simulated by a Newton solver, attached at
+  both ends to bodies we move (aircraft and load); it returns the cable tensions, fed back to the aircraft and the
+  load as external forces. Coupling details: agenda item 6 (professor's document pending).
+
+**3. Collision geometry.** Each aircraft body carries the **same 4 boxes as the visual mesh** (`AIRCRAFT_PARTS` in
+`codes/visualization/meshes.py`: fuselage, wing, horizontal tail, vertical tail; centres and half-extents in body FLU
+axes), added with `add_shape_box`. One source for visual and collision geometry. Shapes on the same body are not
+checked against each other. One box around the whole aircraft was rejected: it fills the space between wing and tail
+and would give false collisions in close formation.
+⚠ The fuselage and tail sizes are rough; only span and chord come from the Aerosonde. Two follow-ups (later):
+- **Tolerance:** a crash should not hinge on exact tail sizes. Use a safety distance in the crash criterion (point 4),
+  so "too close" already counts as a crash.
+- **Geometry from the airframe:** derive the boxes from the airframe dict (span b, chord c̄, plus fuselage and tail
+  dimensions added to the dict), so that changing airframe changes the collision and visual shapes together.
+
+**4. Crash criterion: two thresholds.** For each contact Newton reports, the signed separation (Newton's own
+`contact_surface_separation`, `newton/_src/sim/contacts.py`, also used by its XPBD solver):
+
+  x₀ = X_b0 · p₀,   x₁ = X_b1 · p₁   (contact points from body frame to world, with the body poses X)
+
+  **d = n · (x₁ − x₀) − (m₀ + m₁)**
+
+n: unit contact normal from shape 0 to shape 1; m₀, m₁: shape margins (0 for us). d > 0 is a gap, d < 0 is
+penetration.
+
+```
+d:  penetration ← 0 ──── d_crash ──────── d_warn ────→ far apart
+                  └ crash ┘└── near miss ──┘   (nothing reported beyond d_warn)
+                  freeze      record only
+```
+
+- **d_warn = 0.2 m = Newton's detection gap** (set as the shapes' `gap`): pairs closer than this are reported,
+  farther pairs are not. One parameter, so Newton's gap and our warning threshold cannot disagree.
+- **d_crash < d ≤ d_warn: near miss.** No message during the run: the kernel records it in
+  `near_miss_hist[k, e, j]` (smallest d of aircraft j at step k; +∞ if none). The step index is the timestamp
+  (t = k Δt), so near misses can be reviewed, summarised and plotted after the run. The simulation continues.
+- **d ≤ d_crash = 0.1 m: crash.** `crashed[e, j]`, crash time, `done[e] = 1`, reason; the environment freezes
+  (point 1). A crash already counts before actual contact: the tolerance from point 3.
+- Must hold: d_crash < d_warn.
+- **Reason codes:** 1 = ground (one shape has no body: the ground plane), 2 = aircraft–aircraft. Reserved for later:
+  load–ground, cable, etc.
+
+**5. Mapping a contact back to (e, j).** Contacts come as shape indices (`rigid_contact_shape0/1`). `model.shape_body`
+gives each shape's body (−1 for the ground plane). The model is built in our own loop (for e: `begin_world`; for j:
+`b = add_body(...)`; `end_world`), recording each body index as it is created: `body_of[e, j] = b`, and the inverse
+tables `env_of[b]`, `air_of[b]`. So a contact maps to (e, j) through our own tables, without relying on Newton's
+internal ordering. An aircraft–aircraft contact marks both aircraft.
+
+**6. Runtime rule.** `collide` runs every step on top of our kernel. Measure its cost against the step kernel alone
+(agenda 2d). If Newton is too slow, we write our own detection (design to be discussed then).
+
+**7. Later.** The load (own dynamics in our kernel) and the cable (Newton solver) join the same Newton model
+(point 2): the load as a kinematic body with a collision shape (reason code load–ground), the cable through its nodes
+(cable–ground, cable–aircraft, cable–cable tangling). The near-miss record (`near_miss_hist`) can later serve safety
+metrics or RL rewards.
+
 ---
 ---
 
@@ -930,7 +1025,7 @@ Moot since §3.6: C_Yβ is used in FRD via the sandwich (§1.3b).
 
 ### 3.5 Implementation status
 
-**Code layout (updated 2026-12-02).** Modules follow the notes file by file; physics files contain only
+**Code layout (updated 2026-12-07).** Modules follow the notes file by file; physics files contain only
 `@wp.func`s that take and return one aircraft's value types.
 
 - `codes/sim/air_data.py`: `air_data` (§0.2).
@@ -938,20 +1033,33 @@ Moot since §3.6: C_Yβ is used in FRD via the sandwich (§1.3b).
   (ṗ, v̇), does not integrate; T clamped inside), `lift_coeff` (eqs. 4.9–4.10), `drag_coeff` (eq. 4.11) and
   `aero_force` (eqs. 4.19, 4.18 via the FRD sandwich), §3.6.
 - `codes/sim/rotational.py` (Modules 1–2): `aero_torque` (§1.3b–c), `rotational_dynamics` (eq. 3 → ω̇), `so3_exp`,
-  `orthonormalise` (§2.1).
+  `orthonormalise` (§2.1), `phi_dot(phi, omega)` = J_r(φ)⁻¹ω (§2.6).
 - `codes/sim/params.py`: `MomentCoeffs`, `ForceCoeffs` (`@wp.struct`, FRD numbers as printed), `AEROSONDE_FRD` (one
-  dict, repo values), `coeffs_from_dict(struct_type, values)`.
+  dict, repo values; since 2026-12-07 also m, J_x, J_y, J_z, J_xz and the DUMMY limits, C.4c),
+  `coeffs_from_dict(struct_type, values)`, `inertia_FLU(values)` (I_B = T J_FRD Tᵀ).
 - `codes/sim/kernels.py`: the single `step` kernel, per-aircraft order as in §0.1. **The integrator (RK4 since 2026-12-07) lives only here**, plus the
   `derivatives` func (the right-hand side, called once per stage).
-  Kernel arguments, in order: state p, v, R, ω; inputs T, u, f_ext, w; recording p_hist, v_hist, R_hist, omega_hist;
-  diagnostics low_airspeed; scalars k, dt, g, m, T_min, T_max, ρ, ε; I_B, I_B⁻¹; moment_coeffs, force_coeffs;
+  Kernel arguments, in order: state p, v, R, ω; inputs T, u, f_ext, w; recording p_hist, v_hist, R_hist, omega_hist
+  (n_steps + 1 samples); diagnostics acc_hist, omega_dot_hist, alpha_hist, beta_hist, V_a_hist (n_steps samples,
+  index k = values at state x_k from RK4 stage 1; α, β, V_a from one extra `air_data` call, PROJECT_PLAN §7.1
+  optimisation candidates), low_airspeed (set if any of the 4 stages has V_a < ε); scalars k, dt, g, m, T_min, T_max, ρ, ε; I_B, I_B⁻¹; moment_coeffs, force_coeffs;
   delta_max.
 - `codes/main.py`: the run script: host-side arrays (inputs and test cases), launch loop, low-airspeed warning;
-  switch `TEST = "A" | "B"` for the initial conditions; ρ = 0 switches aerodynamics off. **Since 2026-12-07:** all
+  switch `TEST = "A" | … | "F"` for the initial conditions (C glide, D thrust levels, E banking, F elevator/rudder,
+  PROJECT_PLAN §7.1b); inputs as host-side schedules `T_sched` (n_steps, N) and `u_sched` (n_steps, N, 3), uploaded
+  to the GPU arrays T, u in the launch loop only when a row changes; ρ = 0 switches aerodynamics off; ground warning (any z < 0, no ground in the sim
+  yet); plot loop over `plot_ids` = (env, aircraft) pairs, one set of figures each. **Since 2026-12-07:** all
   aircraft parameters (m, I_B, δ_max, T_min, T_max) come from one variable `airframe = AEROSONDE_FRD` (dict swap =
   airframe swap); I_B is built by `inertia_FLU` (`params.py`) from B&M's FRD J's with T = diag(1, −1, −1), identical
   to the earlier hand-typed matrix. Outside the dict: g, ρ = 1.2682, ε = 1 m/s, Δt. The old Euler validation block
   was removed (it checked Euler-specific errors); proper tests to come (`PROJECT_PLAN.md` §8.0, items 3–4).
+
+- `codes/plotting.py` (host side, numpy + matplotlib, kinematics only, no aero model): `euler_zyx` (ZYX angles of R in
+  FLU, pitch + = nose down, yaw + = nose left; warns near gimbal lock |R₃₁| > 0.999), `flight_path` (‖v‖, γ, χ),
+  `energy` (kinetic, rotational, potential, total), `_panels` (stacked panels vs. time) and `plot_translation`,
+  `plot_rotation`, `plot_flight`, `plot_inputs`, `plot_energy`, `plot_trajectory_3d` (equal ranges on x, y, z: a
+  cube centred on the data; `set_aspect("equal")` collapses the box when one range is 0). Plot list: PROJECT_PLAN
+  §7.1b.
 
 Restructuring check: after moving the code into `sim/`, the validation output was identical to before.
 

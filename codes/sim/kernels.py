@@ -41,6 +41,7 @@ def step(
     beta_hist: wp.array3d(dtype=float),
     V_a_hist: wp.array3d(dtype=float),
     low_airspeed: wp.array2d(dtype=int),
+    done: wp.array(dtype=int),
     k: int,
     dt: float,
     g: float,
@@ -57,6 +58,23 @@ def step(
 ):
     e = wp.tid()
     n = p.shape[1]
+
+    # frozen environment (crashed, SIM_MODEL_NOTES.md §0.4): no integration. In the histories, the pose (p, R) stays
+    # frozen (the wreck stays visible where it crashed); v, omega and the diagnostics are NaN (not defined after a
+    # crash), so plots stop at the crash. Crash time and reason are recorded separately (crash kernel).
+    if done[e] == 1:
+        nan3 = wp.vec3(wp.nan, wp.nan, wp.nan)
+        for j in range(n):
+            p_hist[k + 1, e, j] = p[e, j]
+            R_hist[k + 1, e, j] = R[e, j]
+            v_hist[k + 1, e, j] = nan3
+            omega_hist[k + 1, e, j] = nan3
+            acc_hist[k, e, j] = nan3
+            omega_dot_hist[k, e, j] = nan3
+            alpha_hist[k, e, j] = wp.nan
+            beta_hist[k, e, j] = wp.nan
+            V_a_hist[k, e, j] = wp.nan
+        return
 
     for j in range(n):
         

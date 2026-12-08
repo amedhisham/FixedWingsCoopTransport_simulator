@@ -267,17 +267,22 @@ FRD-sandwich switch giving bit-identical torques. Unit check of `lift_coeff` aga
 (q̄ = 0, so no aerodynamic torque, and later no aerodynamic force).
 
 Parked:
-- **NEXT (start here, next session): test E, banking** (designed 2026-12-07, not yet typed). Needs time-varying
-  inputs first: host-side schedules `T_sched` (n_steps, N) and `u_sched` (n_steps, N, 3), uploaded in the launch loop
-  only when they change (`u.assign`, `T.assign`), and the plots read the schedules instead of constant inputs.
-  Setup: near-level trim as test D (V = 34.4 m/s, T = 18.4 N, nose at α_trim = 0.28° via `rot_y(-alpha_trim)`),
-  T_end = 30 s; aileron pulse from t = 1 s to 2 s, δ_a = 0, +0.05, −0.05, +0.10 rad for aircraft 0–3 (0 = straight
-  reference, 2 = mirror of 1: roll/β/yaw opposite, z and V_a identical). Expected (my estimates): roll rate
-  ≈ 0.4 rad/s during a 0.05 rad pulse (≈ 20° bank), right wing down for δ_a > 0; adverse yaw (C_nδa < 0) and β;
-  then a turn (χ̇ ≈ g tan φ / V ≈ 6°/s), nose drop, descent. Spiral mode likely unstable (classical criterion
-  C_ℓβ C_nr > C_ℓr C_nβ for stability, from memory: 0.012 < 0.018), so the bank may grow slowly into a spiral dive.
-  After test E: Newton for visualisation and collisions (§8.0 item 2a/2b), then the remaining qualitative tests
-  (stall, climb/descent with elevator).
+- **Test F, elevator and rudder: PASSES qualitatively (run 2026-12-08, `TEST = "F"`, T_end = 60 s).** Same trim
+  start as E (one shared branch `TEST in ("E", "F")`). Elevator step at t = 1 s, held: δ_e = −0.05 (TE up) → nose up,
+  slower (≈ 29 m/s), slow climb; δ_e = +0.05 (TE down) → nose down, faster (≈ 44 m/s), descent; new trim close to a
+  rough trim estimate (C_m = 0), no lateral motion. Rudder pulse t = 1–2 s, δ_r = ±0.05: nose yaws left for δ_r > 0,
+  sideslip builds, the aircraft rolls left (C_ℓβ) and turns left; heavily damped Dutch roll (one small β overshoot);
+  then the same slow spiral as E; δ_r < 0 is an exact mirror. With A–F all three control surfaces and thrust have
+  been exercised: a quick sanity check of the simulator, not validation and not a full test campaign.
+- **Test E, banking: PASSES qualitatively (run 2026-12-08, `TEST = "E"`, T_end = 30 s).** Near-level trim as test D
+  (V = 34.4 m/s, T = 18.4 N, nose at α_trim), aileron pulse t = 1–2 s, δ_a = 0, +0.05, −0.05, +0.10 rad. Aircraft 0
+  stays exactly straight; aircraft 1 and 2 are exact mirrors (z, V_a identical; roll, β, y opposite); δ_a > 0 gives
+  right wing down and a right turn, roll rate proportional to δ_a; after the pulse the bank keeps growing, the nose
+  drops, speed builds and the aircraft descends (spiral). First test that exercises the lateral model. Not validation.
+  Needed time-varying inputs: host-side schedules `T_sched` (n_steps, N), `u_sched` (n_steps, N, 3), uploaded in the
+  launch loop only when they change (`u.assign`, `T.assign`); the plots read the schedules.
+  **Next:** Newton for visualisation and collisions (§8.0 item 2a/2b). Remaining qualitative tests (e.g. stall) go
+  into the test rig below.
 - **Test D, thrust levels: PASSES qualitatively (run 2026-12-07, `TEST = "D"`).** Level start at the glide speed,
   T = 0, D/2, D, 2D (D ≈ 18.4 N, trim estimate). With the elevator fixed, thrust changes γ, not the speed: all four
   keep V_a ≈ 34–35 m/s, γ goes from ≈ −10° to ≈ +10°, T = D holds altitude (≈ 5 m lost in 60 s); total energy falls
@@ -293,6 +298,10 @@ Parked:
   nonsense (climbing without thrust, flipping over, divergence). Cheap sanity check of Modules 1–3 together before
   the detailed C1/C2 tests. (Explicit Euler's accuracy limits apply, §8.1.)
 - **Move the validation out of `main.py` into `codes/tests/`**, one file per module/block, runnable after every change.
+  **Test rig and automation (agreed 2026-12-08, later):** the quick sanity tests A–F live as `TEST` switches in
+  `main.py` and are checked by eye plus ad-hoc numbers. A proper rig should turn them (and many more cases: stall,
+  larger inputs, combined inputs, wind, long runs, several environments) into automated tests with pass/fail
+  criteria, runnable after every change.
 - **Module 2:** energy/angular-momentum checks ("chunk 36"); a high-accuracy float64 reference (RK4, Δt/100) as
   the "A" for tumbling (dry-run results in `SIM_MODEL_NOTES.md` §2.5); a perturbed intermediate-axis spin
   (tennis-racket flip) against the known flip period; Δt studies. Depends on the integrator discussion (§8.1).
@@ -385,6 +394,8 @@ Not reported back (assumed fine or not discussed): D_ω drop, force decompositio
    models), plug its numbers into our simulator and compare (§7.1b; candidate to check: Skywalker X8, NTNU).
 4. **Our own validation tests**, alongside item 3: glide test; banking, stall, climb/descent tests (qualitative
    behaviour); per-module sign and number checks; comparison with the book's simulator (mavsim) (§7.1b).
+   **2026-12-08:** quick qualitative sanity tests C–F done (glide, thrust, aileron, elevator, rudder). Still needed:
+   a **proper test rig** with scenarios, pass/fail criteria and automation (§7.1b), and the mavsim comparison.
 5. **Inverse controller outside the simulator:** desired trajectory → T, u, even open loop; candidate: the paper's
    inverse flight dynamics, Steps 1–9 (§7.1). Needed to drive items 3–4 with meaningful inputs.
 6. **Coupling.** Rough direction already given (§8.0 item 5): carriers and payload updated at the same time level,
@@ -512,6 +523,16 @@ Two kinds, both needed:
   - `begin_frame(time)` / `end_frame()` around each frame; in Rerun, `begin_frame(time)` sets the timeline.
 - `wp.transform` uses a quaternion for orientation; our state uses R, so convert with Warp's built-in matrix-to-quaternion function.
 - A simple aircraft shape (a box, or lines for the body axes c, s, n) is enough at first; a proper mesh later.
+
+**Implemented 2026-12-08 (first version):** `codes/visualization/` (`plotting.py` moved here; `meshes.py`: a simple
+aircraft from 4 boxes in body FLU axes, span/chord from the Aerosonde, to swap for a proper 3D model later; `replay.py`:
+`poses_kernel` (R → quaternion by `wp.quat_from_matrix`) and `replay(p_hist, R_hist, dt, ids)`, native Rerun app,
+mesh instances + body axes x red / y green / z blue). `main.py`: `plot_ids` and `replay_ids` lists of (environment,
+aircraft) pairs, [] = off. Start positions: corners of a 2 km box at 1000 m, the same in every environment.
+**Parked:** environments overlap in the replay (same start corners, they never interact): tell them apart, e.g. a
+colour per environment.
+Camera follow: each aircraft is its own entity (`/aircraft/env{e}_ac{j}`); select it and use the 3D view's eye
+tracking option in the Rerun app (works, 2026-12-08; double-click alone may only focus once). From code: `rrb.EyeControls3D(tracking_entity=...)` if needed.
 
 **Setup:** visualise from recorded data, not inside the batched run. The simulator runs thousands of environments on the GPU and stores the states of a few selected ones; those are replayed afterwards. Rendering then never slows the simulation, and the simulator code stays clean.
 
