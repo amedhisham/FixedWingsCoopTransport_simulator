@@ -120,3 +120,34 @@ Measured numbers are in `PROJECT_PLAN.md` §7.1 ("Launch overhead vs. GPU work")
   `T_max`) are not caught. Keep the grouping: state, inputs, recording, diagnostics, scalars, constants.
 - **ρ = 0 is a cheap regression knob:** it zeroes all aerodynamic forces and torques, so any new aero wiring must
   reproduce the no-air results bit for bit.
+
+## 8. Optimisation (parked; revisit when profiling the full simulator)
+
+Measured 2026-12-10 on the laptop (GTX 1650, 4 GB), `codes/benchmarks/time_collisions.py`: 4 aircraft per
+environment, level flight far apart (no contacts, so the narrow phase does almost no work), 500 steps.
+
+| N_env | build [s] | step only [ms/step] | + collisions [ms/step] |
+|---|---|---|---|
+| 1 | 0.15 | 0.069 | 0.84 |
+| 64 | 0.93 | 0.076 | 1.13 |
+| 512 | 7.1 | 0.133 | 1.20 |
+| 4096 | 53 | 0.439 | 1.02 |
+
+Collision check = 7 launches per step (ours: `sync_poses_kernel`, `crash_kernel`; Newton's `collide()`: bounding
+boxes, broad phase, 2 × narrow phase, buffer check). `collide()` alone takes ≈ 0.54 ms of CPU time per call with the
+GPU idle: launch-bound (§4). The overhead is paid **every step** (total grows with n_steps; the fraction stays the
+same), shared by all environments of that step.
+
+Candidates, in order of value:
+1. **CUDA graph capture (highest).** Record one whole step (our `step`, sync, `collide`, crash kernel, later the
+   cable solver) once, replay it as one launch: removes most of the per-step launch overhead, which keeps paying in
+   long back-to-back RL episodes. Needed first: `step` takes `k` as a plain argument, and a recorded graph freezes
+   argument values, so `k` must move into a GPU array.
+2. **Build time: `replicate`.** `build_collision_model` adds every body and box in a Python loop (53 s at 4096
+   environments, once per run). Build one world and let Newton copy it N times.
+3. **Memory (parked until the real inputs are known: cluster GPU, episode length, RL buffer).** Contact buffer:
+   Newton's default 560 slots per environment × 96 B (≈ 220 MB at 4096 environments); settable with
+   `CollisionPipeline(rigid_contact_max=...)`, but a full buffer drops contacts (could hide a crash), so not capped
+   for now. The larger item is our histories: ≈ 1.8 MB per step at 4096 environments (≈ 10.8 GB for a 60 s
+   episode); for RL keep only what the RL buffer needs and record full histories for a few environments.
+4. `air_data` called twice per step (PROJECT_PLAN §7.1, optimisation candidates).

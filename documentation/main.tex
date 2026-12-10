@@ -1,0 +1,53 @@
+\documentclass{article}
+\usepackage{graphicx} % Required for inserting images
+
+\title{p2026ut-optimal-non-stop-traj-Ahmed-Hisham}
+
+\date{December 2026}
+
+\begin{document}
+
+\maketitle
+
+\section{Progress report}
+\emph{Last updated: 10 December 2026.}
+
+\subsection{Done}
+\begin{itemize}
+  \item \textbf{Simulator core} in NVIDIA Warp: batched on the GPU, many independent environments with several
+        aircraft each, one fused kernel per time step.
+  \item \textbf{Fixed-wing 6-DoF dynamics}: Beard \& McLain aerodynamic model (forces and moments, control surfaces,
+        stall blending), Aerosonde parameters from the book's simulator (mavsim); robotics axes (FLU), converted
+        from the aeronautics convention (FRD).
+  \item \textbf{Time integration}: Runge--Kutta 4.
+  \item \textbf{Airframe as one parameter set}: swapping the dictionary swaps the aircraft.
+  \item \textbf{Qualitative sanity tests}: glide, thrust levels, aileron, elevator and rudder responses behave reasonably (qualitative eye check).
+  \item \textbf{Visualisation}: 3D rendering replay (Rerun viewer via Newton) and plotting.
+  \item \textbf{Collision detection} with Newton's collision pipeline (detection only, no contact physics):
+        ground and aircraft--aircraft contacts, near misses recorded, a crashed environment is stopped while the
+        others continue. Cost about 1\,ms per step (vs. approx. 0.5 ms for everything else) , roughly independent of the number of
+        environments. Launch overhead is the main bottleneck, but it can be optimized using cuda graphs.
+\end{itemize}
+
+\subsection{In progress}
+\begin{itemize}
+  \item \textbf{Tether with Newton's cable model}: first experiment (hanging cable with a load) is stable and the
+        load position is correct, but the computed cable tension is off by 5--15\%; under investigation. How accurate do we want this to be?
+  \item \textbf{Rough cable-length sizing} from the minimum turn radius (stall speed, bank limit): first
+        experiments at 30m, 60\,m as a worst case.
+  \item \textbf{Coupling}: Reviewing Sofia's simulink 
+\end{itemize}
+
+\subsection{Next}
+\begin{itemize}
+  \item Cable: tension accuracy, then a cable attached to a carrier flying a circle; load dynamics; aerodynamic
+        drag on the cable (if necessary).
+  \item Coupling of carriers, cables and load in one time step.
+  \item Validation against real data: a benchmark airframe and published performance figures (one test i already thought of and has real data is stalling/stall velocity). A comparison with mavsim might also be useful as a baseline (to test my specific implementation) maybe with an
+        automated test rig.
+  \item Inverse controller: desired trajectory to thrust and control inputs (the one from the paper is more restrictive but stays for sure in the model-valid regions, maybe beneficial to allow end to end control in some situations? especially during exploration).
+  \item Runtime and memory optimisations (e.g. CUDA graphs).
+\end{itemize}
+
+
+\end{document}

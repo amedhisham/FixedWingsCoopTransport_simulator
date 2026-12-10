@@ -64,7 +64,8 @@ def crash_kernel(contact_count: wp.array(dtype=wp.int32),
         e = env_of[b1]
     if e < 0:
         return
-    if done[e] == 1 and env_crash_step[e] < k_state:     # frozen at an earlier check: ignore
+    c = env_crash_step[e]
+    if c >= 0 and c < k_state:     # crashed at an earlier check: frozen, ignore
         return
 
     # separation: contact points body frame -> world, then d = n . (x1 - x0) - (m0 + m1)

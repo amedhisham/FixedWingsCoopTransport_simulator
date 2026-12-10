@@ -104,3 +104,17 @@ def plot_trajectory_3d(p, title="Trajectory"):
     ax.legend()
     ax.set_title(title)
     return fig
+
+
+# Crash markings (SIM_MODEL_NOTES §0.4 point 1): in every time panel a red dashed line at the crash time and red
+# shading after it; a red ✕ at the crash point in the 3D plot; the label (reason) in the legend and the title.
+def mark_crash(figs, t_c, t_end, label, p_c):
+    for f in figs:
+        for ax in f.axes:
+            if ax.name == "3d":
+                ax.scatter(*p_c, color="r", marker="x", s=120, label=label)
+            else:
+                ax.axvline(t_c, color="r", linestyle="--", label=label)
+                ax.axvspan(t_c, t_end, color="r", alpha=0.1)
+            ax.legend(loc="best", fontsize=8)
+        f.suptitle(f"{f.get_suptitle()} | {label} at t = {t_c:.2f} s", color="r")

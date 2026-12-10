@@ -116,18 +116,27 @@ and sets the flag.
   types. The arrays become (N, n) and the kernel becomes per-environment when the cable and load arrive (build
   stage 2 in `PROJECT_PLAN.md` §5.1: n aircraft + point-mass load).
 
-## 0.4 Collision detection (decided 2026-12-08; code typed 2026-12-08, NOT yet run/tested)
+## 0.4 Collision detection (decided 2026-12-08; implemented 2026-12-10; ground crash test passes)
 
-**Status (2026-12-08, end of day):** code in `codes/sim/collisions.py` (`build_collision_model`, `sync_poses_kernel`,
+**Status (2026-12-10):** code in `codes/sim/collisions.py` (`build_collision_model`, `sync_poses_kernel`,
 `record_contact`, `crash_kernel`), freeze block in `step` (`sim/kernels.py`, new arg `done` after `low_airspeed`),
-`AIRCRAFT_PARTS` moved to `sim/params.py` (meshes.py imports it), wiring in `main.py` (chunk 5: `check_collisions(k_state)`
-before the loop with 0 and after each step with k + 1; end-of-run summary). **Next session:** (1) **go through the
-crash-kernel design again with the user** (they typed it but did not fully follow it): the timing (contacts describe
-state k + 1, so records use the state index; `near_miss_hist` has n_steps + 1 rows), one thread per contact applied to
-each aircraft involved, skipping environments frozen at an EARLIER check (`env_crash_step[e] < k_state`, so parallel
-contacts of the same check still record), atomic_min for near misses, arbitrary reason if ground and aircraft hit in
-the same step; (2) test: glide test C from 100 m → ground crash at t ≈ 15–17 s; (3) crash markings in the plots
-(point 1); (4) measure collide() runtime (point 6); (5) update §3.5 code layout (kernel argument order).
+`AIRCRAFT_PARTS` in `sim/params.py` (meshes.py and main.py import it), wiring in `main.py` (`check_collisions(k_state)`
+before the loop with 0 and after each step with k + 1; end-of-run summary). Design gone through again with the user
+2026-12-10 (timing = state index k_state; one thread per contact slot applied to each aircraft involved; skip test).
+**Skip test:** a contact is ignored iff its environment crashed at an EARLIER check, `0 ≤ env_crash_step[e] < k_state`.
+Not `done[e] == 1` alone: a thread of the crash check itself may already see `done = 1` written by another thread
+and would then drop its own aircraft's crash record. Not `done` combined with `env_crash_step` either: GPU threads do
+not guarantee the order in which another thread's writes become visible (`done = 1` could be seen before
+`env_crash_step = k_state`); `env_crash_step` alone reads either −1 or k_state during the crash check, both "carry on".
+`done` is read only by the `step` kernel.
+**Ground crash test passes (2026-12-10):** test C (glide, T = 0, start speeds 20–40 m/s) from z = 100 m, 1 env × 4
+aircraft: aircraft 0 (20 m/s start, phugoid dive) detected as ground crash at state 728; its lowest box corner was at
+z = 0.154 m at state 727 (near miss, no crash) and −0.005 m at state 728 (first state with d ≤ d_crash); environment
+frozen from there (p constant, v and diagnostics NaN). The other 3 aircraft stop too (same environment).
+**⚠ Open before close-formation runs:** aircraft–aircraft crash detection is NOT tested yet, and the tunnelling
+limitation (point 4) is not fixed. Both deferred until aircraft fly close (PROJECT_PLAN §8.0 item 2b).
+Crash markings in the plots done 2026-12-10 (`plotting.mark_crash`; point 1). collide() runtime measured 2026-12-10
+(point 6). §3.5 code layout updated 2026-12-10.
 Prototype check (2026-12-08): Newton + our d formula gave exactly −0.0100 and +0.0900 m for known poses; 4 contacts per
 box resting on the plane.
 
@@ -196,6 +205,25 @@ d:  penetration ← 0 ──── d_crash ──────── d_warn ─�
 - Must hold: d_crash < d_warn.
 - **Reason codes:** 1 = ground (one shape has no body: the ground plane), 2 = aircraft–aircraft. Reserved for later:
   load–ground, cable, etc.
+- **Why the signed d and not the distance ‖x₁ − x₀‖:** the norm is ≥ 0 and cannot tell apart from overlapping
+  (5 cm above the ground and 5 cm sunk in both give 0.05; 30 cm sunk in gives 0.30 > d_warn, i.e. no crash). The
+  sign matters because we only check once per step: at ≈ 34 m/s an aircraft moves ≈ 0.34 m per step (> d_warn), so
+  it can go from "not reported" to "already overlapping" in one step; any negative d is still ≤ d_crash.
+- **Who does what:** `collide()` (Newton) does the geometry only: broad phase (bounding boxes inflated by the gap,
+  different worlds and same-body shapes never paired) then narrow phase (closest surface points; a contact is written
+  if within the gap or overlapping: shapes, points in body frames, normal, margins). It knows nothing about crashes,
+  environments or our thresholds. The crash kernel (ours) computes d from those ingredients (Newton stores them for
+  its solvers, which compute d themselves; we use no solver, so we compute it), maps shape → body → (e, j), applies
+  the two thresholds and writes the records.
+- **Edge case (accepted 2026-12-10):** if, in the same check, one aircraft is below d_crash from both the ground and
+  another aircraft, parallel threads write its `crash_reason` and the last write wins, so the stored reason is either
+  one. Rare; the environment ends either way. (Different aircraft write different cells, so crashes of several
+  aircraft in the same check are all recorded.)
+- ⚠ **Known limitation: tunnelling between checks.** Checks are discrete (once per step). Ground: sink rate at the
+  glide angle ≈ 6 m/s → ≈ 0.06 m per step, caught. Aircraft–aircraft: head-on closing speed ≈ 70 m/s → ≈ 0.7 m per
+  step, more than the wing box (0.02 m thick) or fuselage (0.12 m); two aircraft can be apart at one check and past
+  each other at the next, never seen. Fix later (discuss when formation flight starts): swept check of the motion
+  between two checks, or shapes inflated by about the distance moved per step.
 
 **5. Mapping a contact back to (e, j).** Contacts come as shape indices (`rigid_contact_shape0/1`). `model.shape_body`
 gives each shape's body (−1 for the ground plane). The model is built in our own loop (for e: `begin_world`; for j:
@@ -205,11 +233,283 @@ internal ordering. An aircraft–aircraft contact marks both aircraft.
 
 **6. Runtime rule.** `collide` runs every step on top of our kernel. Measure its cost against the step kernel alone
 (agenda 2d). If Newton is too slow, we write our own detection (design to be discussed then).
+**Measured 2026-12-10:** ≈ +1 ms per step, launch-bound (CPU queuing of 7 small launches), roughly independent of
+N_env; own detection would be launch-bound the same way. Decision: keep Newton's `collide()`. Numbers and parked
+optimisations (CUDA graphs first): `WARP_NOTES.md` §8.
 
 **7. Later.** The load (own dynamics in our kernel) and the cable (Newton solver) join the same Newton model
 (point 2): the load as a kinematic body with a collision shape (reason code load–ground), the cable through its nodes
 (cable–ground, cable–aircraft, cable–cable tangling). The near-miss record (`near_miss_hist`) can later serve safety
 metrics or RL rewards.
+
+## 0.5 Tether: first sizing of the cable length (rough estimate, discussed 2026-12-10)
+
+**Purpose.** A reasonable cable length L for the first Newton cable experiments, not an optimal design. The full
+sizing is a coupled design problem (airframe, load mass, cone angle, speed, thrust, cable material) left for later;
+this section keeps all the reasoning so it does not have to be worked out again. Unless marked otherwise, the
+derivations below are **mine** (standard flight mechanics, not taken from a paper); the coordinated turn itself is
+standard (e.g. B&M).
+
+Symbols: m aircraft mass, S wing area, ρ air density, C_L,max maximum lift coefficient, V airspeed (= speed, no
+wind), φ bank angle, r radius of the circle flown, L cable length, h height of the circle above the load, θ cable
+angle from the vertical (the paper's colatitude), N number of carriers, m_load load mass, T cable tension.
+**L_lift** is the lift (written so it cannot be confused with the cable length L).
+Cable material (point 9): d cable diameter, A = π d²/4 cross-section, ℓ_seg segment length in Newton.
+- **E, Young's modulus [Pa]:** stiffness of the material under stretching. Stress = E · strain, T/A = E · ΔL/L, so a
+  cable stretches by **ΔL = T L / (E A)**. **EA [N]** is the axial stiffness of the cable; per Newton segment the
+  stretch spring is k = EA / ℓ_seg [N/m]. Example: Dyneema (high-strength rope fibre) E ≈ 100 GPa (rough), d = 3 mm
+  → A = 7.1 mm², EA ≈ 7 × 10⁵ N; 100 N over 30 m stretches it ≈ 4 mm. E sets the cable's "spring" between aircraft
+  and load, hence its fastest vibrations and the time step needed.
+- **ν, Poisson's ratio [–]:** how much the material gets thinner when stretched (sideways strain / axial strain),
+  typically 0.3–0.5. With E it gives the shear modulus G = E / (2(1 + ν)) [Pa], used by Newton for the shear and
+  twist stiffness. Matters little for a cable that mostly pulls, but Newton's material input needs it (or G).
+- Other rigidities Newton accepts directly instead of E, ν: **EI** (bending [N·m²]), **kGA** (shear [N]), **GJ**
+  (twist [N·m²]).
+
+**1. Coordinated level turn, no cable (standard).** Lift tilts with the bank; vertical balance and centripetal force:
+
+  L_lift cos φ = m g,  L_lift sin φ = m V²/r  ⇒  **r = V² / (g tan φ)**
+
+r ∝ V²: speed dominates. Two ways to shrink r: fly slower, bank harder. Both are limited (points 2–3).
+
+**2. Stall in a turn.** From the vertical balance L_lift = m g / cos φ = n m g, with the **load factor n = 1/cos φ**.
+The same C_L,max must give n times the lift, so the stall speed rises:
+
+  V_s = √(2 m g / (ρ S C_L,max)),  **V_s,turn = V_s √n = V_s / √(cos φ)**
+
++19 % at φ = 45° (n = 1.41), +41 % at φ = 60° (n = 2). Banking costs stall margin.
+
+**3. Why a bank limit is needed.** Flying at V = V_s,turn, r = V_s² / (g cos φ tan φ) = V_s² / (g sin φ) → V_s²/g as
+φ → 90°: the stall boundary alone does not bound r (the aircraft "stands on its wing"). Real autopilots cap φ,
+typically 30–45° for small UAVs (ArduPilot default roll limit 45°, from memory, not checked). Steep banks also cost
+thrust (induced drag ∝ n²).
+
+**4. Minimum radius, closed form.** Fly with a speed margin V = 1.2 V_s,turn:
+
+  V² = 1.44 · (1/cos φ) · 2 m g / (ρ S C_L,max),  r = V² / (g tan φ)
+
+  **r₀ = 2.88 · (m/S) / (ρ · C_L,max · sin φ)**   (2.88 = 1.2² · 2)
+
+g cancels; size does not appear: only the **wing loading m/S** over C_L,max (and the bank limit, and the margin).
+Numbers with V_s = 15.5 m/s (realistic for the X8 / Skyeye / Aerosonde class: PROJECT_PLAN §8.0 item 3):
+
+| φ_max | n | V_s,turn | V = 1.2 V_s,turn | r₀ |
+|---|---|---|---|---|
+| 30° | 1.15 | 16.7 m/s | 20.0 m/s | 71 m |
+| 45° | 1.41 | 18.4 m/s | 22.1 m/s | 50 m |
+| 60° | 2.00 | 21.9 m/s | 26.3 m/s | 41 m |
+
+Wing loading comparison (φ = 45°): paper's Sec. V airframe m/S = 2/0.25 = 8 kg/m² → r₀ ≈ 22–30 m; our Aerosonde
+m/S = 11/0.55 = 20 kg/m² → r₀ ≈ 50 m. 2.5× the wing loading, 2.5× the circle.
+**Do not use our own model's stall for this:** our B&M model stalls too late (C_L,max ≈ 2.42 at α ≈ 24°, V_s ≈
+11.3 m/s; PROJECT_PLAN §8.0 item 3), so it would give a circle that is too tight. V_s from real data.
+
+**5. The cone (Pythagoras).** The load hangs at the apex, the carriers fly the circle of radius r at height h above
+the load, each cable is a slant side of the cone:
+
+  **L² = r² + h²**,  sin θ = r/L,  cos θ = h/L
+
+Each cable's tension splits into **T · r/L horizontal (inward)** and **T · h/L vertical (down on the aircraft)**.
+Static load (load at rest at the apex, N carriers sharing equally): **N · T · h/L = m_load g**, so
+T = m_load g L / (N h) = m_load g / (N cos θ).
+
+**6. The load in the force balance.** Assumptions: steady circular orbit, load at rest below the centre, N carriers
+sharing equally, straight massless cables. **Load share per aircraft μ = m_load / (N m)** (μ = 1: each aircraft
+carries a load equal to its own mass). Per aircraft, the cable pulls down by μ m g and inward by μ m g tan θ:
+
+  vertical:  L_lift cos φ = (1 + μ) m g
+  horizontal: L_lift sin φ + μ m g tan θ = m V²/r
+
+- The wing carries (1 + μ) m g: load factor (1 + μ)/cos φ, stall speed × √(1 + μ); with the same 1.2 margin
+  **V² = (1 + μ) V₀²** (V₀: the no-load speed of point 4).
+- Substituting: **r = r₀ · (1 + μ) tan φ / [ (1 + μ) tan φ + μ tan θ ]**, always < r₀.
+- So the load **shrinks** the circle (inward pull), but only by **flying faster** (√(1 + μ)).
+- Special case, zero bank (φ = 0): all centripetal force from the cable, μ m g tan θ = m V²/r (the paper's
+  zero-bank result: bank → 0 when the tension balances the centrifugal force).
+
+Aerosonde, φ = 45°, θ = 60° (r₀ = 50 m, V₀ = 22.1 m/s), N = 4:
+
+| μ | m_load | V needed | r | L = r / sin θ |
+|---|---|---|---|---|
+| 0 | 0 | 22.1 m/s | 50 m | 58 m |
+| 0.25 | 11 kg | 24.7 m/s | 37 m | 43 m |
+| 0.5 | 22 kg | 27.1 m/s | 32 m | 37 m |
+| 1.14 | 50 kg | 32.3 m/s | 26 m | 30 m |
+
+(Correction made in the discussion: the 50 kg case does not close at a **fixed** 22 m/s, since V_s,turn rises to
+≈ 22.6 m/s; it closes at ≈ 32 m/s.)
+What then limits the load is no longer geometry:
+- **Thrust:** induced drag ∝ (wing load)² ≈ (1 + μ)², parasite drag ∝ V². ⚠ Our T_max is a DUMMY (10⁶ N, C.4c),
+  so the simulator cannot see this limit yet (agenda item 8).
+- **Structure:** wing load factor (1 + μ)/cos φ ≈ 3 at μ = 1.14, φ = 45°; small UAVs are rated roughly 3–4 g
+  (rough, not sourced).
+- **Cable:** T = m_load g / (N cos θ) = 245 N per cable in the 50 kg case.
+The design numbers: **μ = m_load/(N m), θ, and the wing loading m/S** (with φ_max and the speed margin).
+
+**7. Why long cables are costly.**
+
+| issue | scales with | why it matters |
+|---|---|---|
+| aerodynamic drag on the cable | ∝ L · d · V² | probably the largest (estimate below) |
+| cable weight and sag | ∝ L | the cable is no longer straight; part of the tension holds the cable itself |
+| slow dynamics | lower natural frequencies for longer L | waves along the cable, slack-then-snap events |
+| strength and material | tension ∝ load, weight ∝ L | a long cable carries its own weight: thicker, heavier, more drag |
+| simulation cost | number of segments ∝ L | Newton models the cable as segments (point 9) |
+
+**Cable drag estimate (mine, rough).** On the cone every point of the cable moves on a circle; its speed grows
+linearly from 0 at the load to V at the carrier, v(s) = V s/L. With cross-flow drag ½ ρ C_D d v² per unit length
+(d cable diameter, C_D ≈ 1 for a cylinder):
+
+  D_cable = ∫₀ᴸ ½ ρ C_D d (V s/L)² ds = **½ ρ C_D d V² · L/3**
+
+d = 3 mm, V = 22 m/s, L = 60 m: D_cable ≈ 18 N per cable, about the **aircraft's own drag** in the steady glide
+(18.4 N, my trim estimate): a 60 m cable roughly doubles each carrier's thrust. Strong reason for short cables.
+Ways to shorten the cable: larger θ (L = r / sin θ shorter, but T = m_load g/(N cos θ) larger); the load itself
+(μ > 0 tightens the circle, at higher speed); lower wing loading (airframe choice).
+
+**8. Decision (2026-12-10).** The cable length is a **parameter**, not a constant. First Newton experiments at
+**L = 30–40 m** (the r(μ) range for a moderate load, μ ≈ 0.5: r ≈ 32 m, L ≈ 37 m; keeps cable drag and segment
+count down), and **L = 60 m** as the no-load worst case (φ_max = 45°, θ = 60°: a 30-60-90 triangle, r ≈ 50 m,
+L = 2r/√3 ≈ 58 m → 60 m, h = L/2 = 30 m), to check that a long cable also works. Free-flight r is the conservative
+choice: the carriers can fly it whatever the tension.
+
+**9. What Newton handles and what we add (checked in the Newton 1.8 source, 2026-12-10).** Newton's cable is a
+**rod**: `ModelBuilder.add_rod(rod=newton.Rod(...))` builds a chain of capsule rigid bodies connected by rod joints
+with stretch, shear, bend and twist response (stiffness and damping per joint), solved by a Newton solver (VBD among
+the cable examples).
+- **Newton:** segment mass (capsule geometry and density), **gravity** on every segment, **elasticity** (from
+  Young's modulus E, radius and Poisson's ratio ν or shear modulus G, or directly the rigidities EA, EI, kGA),
+  **tension** and its dynamics (waves, sag, slack), and **collisions** of the segments through the same collision
+  pipeline (cable–ground, cable–aircraft, cable–cable; §0.4 point 7).
+- **Not in Newton (found no drag or wind in the solver):** **aerodynamic drag on the cable.** To add on the Warp
+  side: a kernel that computes per-segment drag from the segment's velocity relative to the air (cross-flow
+  component, ½ ρ C_D d ℓ_seg v_⊥²) and writes it as an external force on that segment's body, every step.
+- **Offline (not in the simulation):** choosing the material and diameter (breaking strength vs. the expected
+  tension, weight per metre, drag). The result enters the simulation only as numbers (radius, density, E, ν). A
+  cheap in-sim check could flag tension above the rated load (later).
+
+**10. Literature.**
+
+| paper | L | notes |
+|---|---|---|
+| fixed-wing inverse dynamics (Sec. V) | 20 m | θ = 60°, r = 18.544 m, v₀ = 11.7 m/s, 2 kg, S = 0.25 m², C_Lα = 4.3; α ≈ 16° |
+| geometry of coordinated trajectories | 0.8 m rest length | carriers on r = 1.2 m (abstract carriers) |
+| cyclic nullspace coordination | 0.8 m, 1 m (sim), 0.5 m (quadrotor experiment) | lab scale |
+| non-stop carriers, variable cable length | ≈ 1 m | lab scale |
+
+No paper gives a realistic fixed-wing L. The inverse-dynamics paper's 20 m comes mainly from its **low speed** (r ∝
+V²; without any cable, a 45° bank at 11.7 m/s already gives r ≈ 14 m < 18.5 m), and that speed is at or below its
+own airframe's stall: with α_max = 12° (the paper's pre-stall range) C_L,max = 4.3 · 0.209 = 0.90 →
+V_s = √(2 · 2 · 9.81 / (1.225 · 0.25 · 0.90)) ≈ 11.9 m/s (C_L,max = 1.0–1.2 gives 10.3–11.3 m/s). A realistic L for
+their airframe with the method above (φ = 45°, θ = 60°, margin 1.2): V_s = 11.9 → V = 17.0 m/s, r = 29.5 m,
+**L ≈ 34 m**; V_s = 10.3 → V = 14.7 m/s, r = 22.1 m, **L ≈ 26 m**. So ≈ 25–35 m, not 20 m.
+
+## 0.6 Newton cable: first experiments (scratch, 2026-12-10; OPEN, to come back to)
+
+Script: `codes/experiments/cable_exp1_hang.py` (copied from scratch 2026-12-10; exploratory, to be rewritten when
+the cable work resumes.
+
+**Experiment 1: static hanging cable.** 30 m cable, 30 segments of 1 m, top end on a fixed kinematic anchor
+(stand-in for an aircraft), 10 kg load (sphere) on a ball joint at the bottom; gravity only; Newton's VBD solver,
+Δt = 0.01 s with 10 substeps, 20 (and 100) solver iterations.
+
+| | measured | expected (static) |
+|---|---|---|
+| cable mass | 0.206 kg | 0.206 kg |
+| stability | settles in ≈ 5 s, no blow-up | — |
+| load position | z = −30.207 m | −30.204 m (rest + 4.2 mm stretch) |
+| total stretch | 4.5 mm | 4.2 mm |
+| tension top → bottom, 20 iterations | 116 → 106 N | 100.1 → 98.2 N (+6 … +16 %) |
+| tension top → bottom, 100 iterations | 96 → 86 N | 100.1 → 98.2 N (−5 … −12 %) |
+| wall time | 7.6 ms/step (20 it.), 39 ms/step (100 it.), no CUDA graph | — |
+
+Tension read from the solver's joint reaction (`solver.joint_lambda_lin`), equal to stretch × stiffness. Everything
+is at rest (v = 0) but the forces are not at the static equilibrium; more iterations move the error, do not remove
+it; the slope along the cable is wrong too (≈ 10 N top-to-bottom instead of 2 N). Positions are fine to the mm.
+**The tension is not trustworthy yet, and tension is what goes back to the aircraft.** My guess, not checked: the
+mass ratio (load 10 kg vs. 7 g per segment, ≈ 1450×), which iterative solvers like VBD handle badly (see VBD below).
+
+**Choices made by me in the experiment (to revisit with the user):**
+1. **Material "Dyneema-like"** (d = 3 mm, density 970 kg/m³, E ≈ 100 GPa, rough values from memory, not sourced):
+   my choice, a common high-strength rope fibre. Newton has **no material library**: it takes numbers only (radius,
+   density via the shape config, and E with ν or G, or the rigidities EA, EI, kGA, GJ directly). In the experiment
+   the stretch stiffness was given directly as k = EA/ℓ_seg; bend stiffness 0 (a rope, not a rod).
+2. **30 segments of 1 m:** my choice (round number). Open: how many segments are needed (accuracy of the shape and
+   the waves vs. cost; mass per segment also affects the solver, see the mass ratio).
+3. **Solver VBD:** my choice, because Newton's cable examples use it. Newton has other solvers (e.g. XPBD,
+   Featherstone, MuJoCo); which ones support rod joints and give accurate tension is open.
+
+**The cable model (what `add_rod` builds).** A chain of short rigid capsules (one rigid body per segment), connected
+by **rod joints**; each joint acts like springs (with optional damping) for stretch (along the cable), shear
+(sideways offset), bend and twist between neighbouring segments. Sag, swinging and waves come out of this chain plus
+gravity. A discrete "elastic rod" model; the alternative of a single spring between aircraft and load would have no
+cable mass, sag or waves.
+
+**VBD in short (from memory: Chen et al., "Vertex Block Descent", SIGGRAPH 2024; the rigid-body/constraint version
+AVBD: Giles et al., SIGGRAPH 2025; not checked).**
+- One implicit-Euler time step is written as a **minimisation**: find the new positions that minimise
+  (inertia term: stay close to where momentum would carry you) + (elastic energy of the springs) + (constraints).
+- Solved **iteratively, one body at a time** (block coordinate descent): each body moves to its best position with
+  its neighbours held fixed; bodies that are not neighbours are updated in parallel (graph colouring:
+  `builder.color()`); repeated for a fixed number of iterations.
+- Consequence: the result is only as accurate as the iterations allow. Along a chain, information moves about one
+  body per iteration, so a long chain with a heavy end needs many iterations; with a fixed count the solver stops
+  at an approximate state. Stable even with stiff springs (implicit), but not necessarily exact.
+- Newton's default rigid path ("compliant ALM", augmented Lagrangian): each constraint carries a multiplier λ (the
+  accumulated reaction force, `joint_lambda_lin`), and the effective stiffness is k_eff = k ρ / (k + ρ) with an
+  internal conditioning parameter ρ. This λ is what we read as tension.
+
+**API lessons (Newton 1.8), with what they mean:**
+- **Bodies, joints, articulations.** A body is a rigid object; a joint connects two bodies (parent → child) and
+  says how they may move relative to each other (ball = rotate freely about a point, free = anything, rod = the
+  cable springs). An **articulation** is a tree of joints that Newton treats as one connected mechanism. Rule:
+  every joint must belong to exactly **one** articulation; connected parts must be in the **same** one; its joint
+  list must be in **increasing index order** (`sorted(...)` works).
+- **`add_body` vs `add_link`.** `add_body` silently adds a free joint and its own articulation (fine for a lone
+  body, wrong for something we connect). For connected parts use `add_link` (no joint) and add the joints
+  ourselves, including a **root joint** for the first body (here `add_joint_free(child=anchor)`).
+- **Kinematic anchor:** `add_link(is_kinematic=True)` + free root joint; Newton does not move it, we set its pose
+  (same idea as our aircraft in the collision model, §0.4).
+- **Rod:** `newton.Rod.create_straight(start, direction, length, segment_count, radius)`, then
+  `builder.add_rod(rod=..., cfg=..., stretch_stiffness=..., bend_stiffness=..., wrap_in_articulation=False)` →
+  (segment bodies, rod joints). Segment frame: local +Z along the cable, origin at the segment centre; its ends are
+  at local z = ±ℓ_seg/2. Attach the ends with ball joints at those points.
+- **Don't call `newton.eval_fk`** for this setup: it rebuilds the poses from the joint angles, and with all angles 0
+  it flipped the whole chain upward (load on top). The poses set by the builder are already right.
+- **Before `finalize`, call `builder.color()`** (VBD needs the colouring). Solver: `newton.solvers.SolverVBD(model,
+  iterations=...)`; per substep `state_0.clear_forces()`, `solver.step(state_0, state_1, control, None, dt_sub)`,
+  swap the two states. External forces (e.g. our cable drag) go into `state_0.body_f` (per body: force, torque,
+  world frame).
+- **Speed:** without CUDA graphs a single cable costs 7.6 ms/step (launch overhead again, `WARP_NOTES.md` §8); the
+  Newton examples capture the substep loop in a graph (`wp.ScopedCapture`).
+
+**Cable breaking and thickness (discussed 2026-12-10).**
+- **Newton does not model failure:** a Newton cable stretches under any tension and never snaps.
+- **Decision: a tension above the rated load is flagged like a collision** (§0.4): a new crash reason
+  "cable broken", the environment ends (frozen, `done[e] = 1`), recorded with its step; possibly a near-miss-like
+  warning band below the breaking load (e.g. tension above a fraction of it), to decide when implemented. Needs a
+  reliable tension reading first (the open accuracy issue above).
+- **Diameter chosen offline:** the thinnest cable whose breaking load is well above the expected tension, with a
+  margin for dynamic peaks (snap loads when a slack cable goes taut; rope practice uses factors of roughly 5–10,
+  from memory, not sourced). Strength grows with d², drag only with d, so thinner is better as long as it holds.
+- Rough Dyneema figures (from memory, not sourced): 3 mm breaks at ≈ 7–9 kN, 1 mm at ≈ 1 kN. With the 10 kg test
+  load (≈ 100 N) even 1 mm has a large margin: the 3 mm of the experiment is oversized.
+- **Cable drag cannot be neglected even for thin cables** (D_cable ≈ ½ ρ C_D d V² L/3, §0.5 point 7; V = 22 m/s,
+  L = 35 m, C_D ≈ 1):
+
+| d | cable drag | vs. aircraft drag (≈ 18 N) |
+|---|---|---|
+| 3 mm | ≈ 10 N | ≈ 55 % |
+| 1 mm | ≈ 3.5 N | ≈ 19 % |
+| 0.5 mm | ≈ 1.7 N | ≈ 9 % |
+
+  V² and L keep it at 10–20 % of the aircraft's drag, and it acts most at the carrier end. Keep the drag term (one
+  small Warp kernel, §0.5 point 9); first cable-on-carrier experiments may run without it and add it right after.
+
+**Next experiments (agreed 2026-12-10):** (1) tension accuracy: vary iterations, substeps, segment count, cable vs.
+load mass; if the mass ratio is the cause, consider reading the force on the aircraft another way (e.g. from the
+motion of the load and the top segment) instead of the solver's λ; (2) moving anchor on the 50 m circle at 22 m/s
+(the real case): cable shape and tension; (3) runtime with CUDA graphs.
 
 ---
 ---
@@ -1042,13 +1342,23 @@ Moot since §3.6: C_Yβ is used in FRD via the sandwich (§1.3b).
   Kernel arguments, in order: state p, v, R, ω; inputs T, u, f_ext, w; recording p_hist, v_hist, R_hist, omega_hist
   (n_steps + 1 samples); diagnostics acc_hist, omega_dot_hist, alpha_hist, beta_hist, V_a_hist (n_steps samples,
   index k = values at state x_k from RK4 stage 1; α, β, V_a from one extra `air_data` call, PROJECT_PLAN §7.1
-  optimisation candidates), low_airspeed (set if any of the 4 stages has V_a < ε); scalars k, dt, g, m, T_min, T_max, ρ, ε; I_B, I_B⁻¹; moment_coeffs, force_coeffs;
-  delta_max.
+  optimisation candidates), low_airspeed (set if any of the 4 stages has V_a < ε); done (per environment, read only;
+  set by the crash kernel, §0.4); scalars k, dt, g, m, T_min, T_max, ρ, ε; I_B, I_B⁻¹; moment_coeffs, force_coeffs;
+  delta_max. **Freeze block (2026-12-08):** if done[e] = 1, the thread copies p, R into p_hist, R_hist at k + 1, writes
+  NaN to v_hist, omega_hist (k + 1) and to the diagnostics (k), and returns without integrating.
+- `codes/sim/collisions.py` (§0.4): `build_collision_model` (Newton model: one kinematic body per aircraft with the
+  `AIRCRAFT_PARTS` boxes, one world per environment, shared ground plane, gap = d_warn; tables body_of, env_of,
+  air_of), `sync_poses_kernel` (p, R → Newton body_q), `record_contact` and `crash_kernel` (d per contact, crash /
+  near-miss records). `AIRCRAFT_PARTS` (boxes: centre, half-extents, body FLU) is in `params.py`.
+- `codes/visualization/` (plots, meshes, Rerun replay: PROJECT_PLAN §9.8) and `codes/benchmarks/time_collisions.py`
+  (runtime of the collision check, `WARP_NOTES.md` §8).
 - `codes/main.py`: the run script: host-side arrays (inputs and test cases), launch loop, low-airspeed warning;
   switch `TEST = "A" | … | "F"` for the initial conditions (C glide, D thrust levels, E banking, F elevator/rudder,
   PROJECT_PLAN §7.1b); inputs as host-side schedules `T_sched` (n_steps, N) and `u_sched` (n_steps, N, 3), uploaded
-  to the GPU arrays T, u in the launch loop only when a row changes; ρ = 0 switches aerodynamics off; ground warning (any z < 0, no ground in the sim
-  yet); plot loop over `plot_ids` = (env, aircraft) pairs, one set of figures each. **Since 2026-12-07:** all
+  to the GPU arrays T, u in the launch loop only when a row changes; ρ = 0 switches aerodynamics off; collision detection (`check_collisions(k_state)`: before the
+  loop with 0, after each step with k + 1) and the end-of-run crash / near-miss summary (since 2026-12-10; replaces
+  the old z < 0 ground warning); plot loop over `plot_ids` = (env, aircraft) pairs, one set of figures each, crash
+  markings by `plotting.mark_crash`; replay over `replay_ids`. **Since 2026-12-07:** all
   aircraft parameters (m, I_B, δ_max, T_min, T_max) come from one variable `airframe = AEROSONDE_FRD` (dict swap =
   airframe swap); I_B is built by `inertia_FLU` (`params.py`) from B&M's FRD J's with T = diag(1, −1, −1), identical
   to the earlier hand-typed matrix. Outside the dict: g, ρ = 1.2682, ε = 1 m/s, Δt. The old Euler validation block

@@ -2,7 +2,7 @@ import numpy as np
 import warp as wp
 import warnings
 from sim.kernels import step
-from sim.params import AEROSONDE_FRD, MomentCoeffs, ForceCoeffs, coeffs_from_dict, inertia_FLU
+from sim.params import AEROSONDE_FRD, MomentCoeffs, ForceCoeffs, coeffs_from_dict, inertia_FLU, AIRCRAFT_PARTS
 import matplotlib.pyplot as plt
 from visualization import plotting
 from visualization.replay import replay
@@ -45,7 +45,7 @@ box_corners = np.array([[0.0, 0.0], [0.0, 2000.0], [2000.0, 0.0], [2000.0, 2000.
 assert n_air == 4, "start layout written for 4 aircraft per environment"
 p0_np = np.zeros((N, 3), dtype=np.float32)
 p0_np[:, :2] = np.tile(box_corners, (N_env, 1))
-p0_np[:, 2] = 1000.0
+p0_np[:, 2] = 100.0
 
 v0_np = np.zeros((N, 3), dtype=np.float32)
 v0_np[:, 0] = np.linspace(10.0, 25.0, N)
@@ -60,7 +60,7 @@ def rot_y(phi):
 theta_up = np.radians([90.0, 30.0, 0.0, 0.0])
 R_np = np.stack([rot_y(-th) for th in theta_up]).astype(np.float32)
 
-TEST = "F"   # "A": static R, Module 3 thrust. "B": rotation. "C": glide. "D": thrust levels. "E": banking (PROJECT_PLAN §7.1b).
+TEST = "C"   # "A": static R, Module 3 thrust. "B": rotation. "C": glide. "D": thrust levels. "E": banking (PROJECT_PLAN §7.1b).
 
 if TEST == "A":
     T_np = np.array([m * g, 50.0, -50.0, 2.0e6], dtype=np.float32)
@@ -195,14 +195,7 @@ wp.synchronize_device(device)
 low_np = low_airspeed.numpy()
 if low_np.any():
     warnings.warn(f"Airspeed dropped below eps = {eps} m/s for aircraft {np.argwhere(low_np).tolist()}")
-
-# No ground in the sim yet (PROJECT_PLAN §8.0 item 2b): warn if any aircraft went below z = 0.
-z_min = p_hist.numpy()[..., 2].min(axis=0)   # lowest altitude per (env, aircraft) over the run
-below = np.argwhere(z_min < 0.0)
-if below.size:
-    warnings.warn(f"No ground in the sim: aircraft {below.tolist()} went below z = 0 "
-                  f"(lowest z = {z_min.min():.1f} m). Results after that point are meaningless.")
-
+    
 # Collision summary (records reviewed after the run, §0.4)
 cs, cr, nm = crash_step.numpy(), crash_reason.numpy(), near_miss_hist.numpy()
 reasons = {1: "ground", 2: "aircraft-aircraft"}
@@ -216,8 +209,8 @@ for e, j in np.argwhere(np.isfinite(nm).any(axis=0)):
 # ============================================================
 # PLOTS (host side, one aircraft at a time): PROJECT_PLAN.md §7.1b
 # ============================================================
-plot_ids = []   # (environment, aircraft) pairs to plot
-replay_ids = [(0, 0), (0, 1), (0, 2), (0, 3)]   # (environment, aircraft) pairs to replay in 3D; [] = no replay
+plot_ids = [(0, 0), (0, 1)]   # (environment, aircraft) pairs to plot
+replay_ids = []   # (environment, aircraft) pairs to replay in 3D; [] = no replay
 
 t = dt * np.arange(n_steps + 1)  # state samples
 t_d = t[:-1]                     # diagnostics and inputs (one per step)
@@ -237,7 +230,17 @@ for e_plot, j_plot in plot_ids:
             plotting.plot_flight(t, t_d, v_h, alpha_h, beta_h, Va_h),
             plotting.plot_inputs(t_d, T_h, u_h),
             plotting.plot_energy(t, p_h, v_h, om_h, m, I_B_np, g),
-            plotting.plot_trajectory_3d(p_h)]
+            plotting.plot_trajectory_3d(p_h)]    
+    
+    k_c = int(env_crash_step.numpy()[e_plot])     # state index of this environment's crash, -1 = none
+    if k_c >= 0:
+        if cs[e_plot, j_plot] >= 0:               # this aircraft crashed
+            label = f"CRASH ({reasons[int(cr[e_plot, j_plot])]})"
+        else:                                     # another aircraft of the environment crashed: frozen with it
+            label = f"env frozen: aircraft {np.where(cs[e_plot] >= 0)[0].tolist()} crashed"
+        plotting.mark_crash(figs, k_c * dt, t[-1], label, p_h[k_c])
+
+    
     for f in figs:
         f.suptitle(f"{f.get_suptitle()} | env {e_plot}, aircraft {j_plot}")
 

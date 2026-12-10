@@ -383,21 +383,63 @@ Not reported back (assumed fine or not discussed): D_ω drop, force decompositio
 2. **Newton, four separate pieces:**
    - a. *Rendering / visualisation:* use Newton's viewer to watch the aircraft (and later cables and load).
    - b. *Collisions:* contacts (ground, obstacles, aircraft–aircraft) from Newton.
-     **⚠ GROUND (2026-12-07): there is no ground in the sim yet.** Aircraft fly straight through z = 0 with no
-     warning. Until Newton's ground contact is in, keep tests high enough (glide test C starts at 1000 m, loses
-     ≈ 6 m/s). Must not be forgotten.
+     **Implemented 2026-12-10** (detection only, no contact physics: `SIM_MODEL_NOTES.md` §0.4); ground crash
+     test passes. The old "below z = 0" warning in `main.py` was removed (2026-12-10).
+     **⚠ BEFORE TRUSTING ANY CLOSE-FORMATION RUN (decided 2026-12-10, to do as soon as aircraft fly close):**
+     (1) **aircraft–aircraft crash detection is NOT tested** (only ground); test it first, e.g. two aircraft on
+     converging paths. (2) **Tunnelling:** checks are once per step; at ≈ 70 m/s head-on closing speed the aircraft
+     move ≈ 0.7 m per step, more than the wing box (0.02 m thick) or the fuselage (0.12 m), so two aircraft can pass
+     through each other between two checks and the crash is never seen. Fix to discuss then (swept check, or shapes
+     inflated by the distance moved per step). Details: `SIM_MODEL_NOTES.md` §0.4 point 4.
    - c. *Tether:* Newton's cable model (VBD or other) as the cable between carriers and load; it returns the
      tension (ties to item 6).
    - d. *Integration and runtime:* how our Warp kernels and Newton's solver step together, and measure the runtime
      cost against our fused kernel (professor: fine as long as it doesn't penalise runtime too much).
+     Collisions measured 2026-12-10 (`codes/benchmarks/time_collisions.py`): ≈ +1 ms per step, launch-bound,
+     roughly independent of N_env; decision: keep Newton's `collide()`. Parked optimisations (CUDA graphs first,
+     `replicate`, memory): `WARP_NOTES.md` §8.
 3. **Benchmark search:** published experiments for a specific airframe (flight tests, wind tunnel, identified
    models), plug its numbers into our simulator and compare (§7.1b; candidate to check: Skywalker X8, NTNU).
+   **Also collect single benchmark numbers** (published performance figures) and compare each one against our
+   simulator; each covers only one aspect, but each is a real check. **First one (2026-12-10): stall speed.**
+   - Published (manufacturer or user data; not flight tests): Skywalker X8 stall ≈ 14 m/s (forum reports),
+     cruise ≈ 17–20 m/s; Skyeye 5000 / Mugin-5 stall 55 km/h ≈ 15.3 m/s (vendor; VTOL variant 65 km/h), cruise
+     120 km/h ≈ 33 m/s; Aerosonde: no stall speed published, Mk 4.4 cruise 62 kt ≈ 32 m/s (15 kg), Mk 4.8
+     47–70 kt ≈ 24–36 m/s (54 kg MTOW). The inverse-dynamics paper gives cruise bands only (Class A 15–25 m/s,
+     Class B 25–30 m/s), no stall or minimum speed.
+   - **⚠ Problem found in our model (my own estimate, V_s = √(2mg/(ρ S C_L,max))):** B&M's stall blending
+     (α₀ = 0.47 rad, M = 50) gives C_L,max ≈ 2.42 at α ≈ 24°, so our Aerosonde (11 kg, S = 0.55 m²) stalls at
+     ≈ 11.3 m/s; a realistic C_L,max of 1.2–1.4 for this class gives ≈ 15–16 m/s. Our simulator lets the aircraft
+     fly too slow and at too high α (an RL agent would exploit it; cf. the stall FLAG in `SIM_MODEL_NOTES.md`
+     §3.3). To fix with the benchmark airframe (realistic α₀ / C_L,max) and an α > α_max validity flag.
 4. **Our own validation tests**, alongside item 3: glide test; banking, stall, climb/descent tests (qualitative
    behaviour); per-module sign and number checks; comparison with the book's simulator (mavsim) (§7.1b).
    **2026-12-08:** quick qualitative sanity tests C–F done (glide, thrust, aileron, elevator, rudder). Still needed:
    a **proper test rig** with scenarios, pass/fail criteria and automation (§7.1b), and the mavsim comparison.
 5. **Inverse controller outside the simulator:** desired trajectory → T, u, even open loop; candidate: the paper's
    inverse flight dynamics, Steps 1–9 (§7.1). Needed to drive items 3–4 with meaningful inputs.
+   **Restrictions of the paper's inverse map (noted 2026-12-10):** it covers only a restricted class of flight:
+   coordinated flight β = 0 imposed (Step 3), which makes the attitude unique and removes a degree of freedom;
+   pointwise quasi-steady inversion (Step 6: α and attitude change instantly, rotational lag ignored); control
+   surfaces assumed not to affect lift/drag (Step 5); linear pre-stall polar, thrust along the body axis; the
+   trajectory is given and feasibility only checked afterwards (no search); wings-level tie-break when the lateral
+   force ≈ 0. So it excludes possible trajectories (sideslip, dynamic manoeuvres, force shaping with the surfaces,
+   flight near stall). Our forward simulator has none of these restrictions, so a search in it can go beyond them;
+   but the excluded regions are also where our model is least trustworthy (large β, near stall: see the stall-speed
+   finding, item 3), where a search would exploit model errors. Needs a balance.
+   **OPEN design question (user, 2026-12-10): what is the controller's role in the final system?** Not only test
+   inputs. Options:
+   - (a) **End-to-end:** the search (RL) outputs T, u directly. Full use of the physics; hardest to learn; exploits
+     model errors most.
+   - (b) **Paper's inverse map as the layer below the search:** the search acts in trajectory space, the map turns
+     a trajectory into T, u. Transparent, but limited to coordinated, quasi-steady, pre-stall flight.
+   - (c) **A more transparent but less restricted inverse map** (my recommendation, to discuss): search in
+     trajectory space plus the freedoms the paper fixes (e.g. β, dynamic attitude), with the validity region made
+     **explicit bounds** (α ≤ α_max, |β| ≤ β_max, thrust, load factor) instead of being enforced implicitly by
+     restrictive assumptions. Balance between exploiting the controls and staying where the model holds.
+   To raise with the professors (the 2026-12-03 meeting only placed the inverse controller "outside the simulator").
+   **PARKED (2026-12-10) until the user has discussed it with the professor.**  a **new inverse
+   controller** may need to be designed (not the paper's map as is); to be thought through then.
 6. **Coupling.** Rough direction already given (§8.0 item 5): carriers and payload updated at the same time level,
    their new states go into the Newton cable model, which returns the new tension for the next step; no mixed time
    levels. Refine when the professor's detailed document arrives.
@@ -437,6 +479,16 @@ Not reported back (assumed fine or not discussed): D_ω drop, force decompositio
   the tension becomes an output (§7.1). Decides the coupling scheme above.
 - **Airframe, briefly** (added 2026-12-03): conventional tail vs. X8; Aerosonde (~11 kg, 0.55 m²) vs. the paper's
   2 kg / 0.25 m². Only a parameter switch for us (another dict in `params.py`).
+- **Cable length and system sizing** (added 2026-12-10; full reasoning in `SIM_MODEL_NOTES.md` §0.5): the minimum
+  circle is set by the stall speed (r ∝ V²; closed form r₀ = 2.88 (m/S)/(ρ C_L,max sin φ)), so the wing loading
+  decides it; the load share μ = m_load/(N m) tightens the circle but forces faster flight; long cables cost drag
+  (≈ the aircraft's own drag for 60 m), weight, slow dynamics. Our choice: L as a parameter, 30–40 m first, 60 m as
+  the no-load worst case. The paper's 20 m example flies at its airframe's stall (α ≈ 16°); a realistic L for that
+  airframe is ≈ 25–35 m. Questions: is this sizing logic acceptable? target load mass and number of carriers?
+  bank limit? cable material, or keep it a parameter?
+- **Role of the inverse controller in the final system** (added 2026-12-10; details §8.0 item 5): end-to-end RL on
+  T, u; the paper's inverse map under a trajectory-space search (transparent but restricted to β = 0,
+  quasi-steady, pre-stall); or a less restricted inverse map with explicit validity bounds (our recommendation).
 - **τ_prop needed?** (added 2026-12-03): propeller reaction torque is 0 now; modelling it needs a propeller model
   tied to T (§7.1).
 
