@@ -1,7 +1,7 @@
 import numpy as np
 import warp as wp
 import warnings
-from sim.kernels import step
+from sim.carrier_kernel import carrier_step
 from sim.params import AEROSONDE_FRD, MomentCoeffs, ForceCoeffs, coeffs_from_dict, inertia_FLU, AIRCRAFT_PARTS
 import matplotlib.pyplot as plt
 from visualization import plotting
@@ -181,7 +181,7 @@ for k in range(n_steps):
     if k == 0 or not np.array_equal(T_sched[k], T_sched[k - 1]):
         T.assign(T_sched[k].reshape(N_env, n_air))
     wp.launch(
-        step,
+        carrier_step,
         dim=N_env,
                 inputs=[p, v, R, omega, T, u, f_ext, w, p_hist, v_hist, R_hist, omega_hist,
                 acc_hist, omega_dot_hist, alpha_hist, beta_hist, V_a_hist, low_airspeed,done,

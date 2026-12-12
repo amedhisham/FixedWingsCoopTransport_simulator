@@ -1,0 +1,133 @@
+--- a/codes/main.py
++++ b/codes/main.py
+@@ -2,11 +2,13 @@
+ import warp as wp
+ import warnings
+ from sim.carrier_kernel import carrier_step
+-from sim.params import AEROSONDE_FRD, MomentCoeffs, ForceCoeffs, coeffs_from_dict, inertia_FLU, AIRCRAFT_PARTS
++from sim.params import AEROSONDE_FRD, MomentCoeffs, ForceCoeffs, coeffs_from_dict, inertia_FLU, AIRCRAFT_PARTS, LOAD_BOX, CABLE
+ import matplotlib.pyplot as plt
+ from visualization import plotting
+ from visualization.replay import replay
+ from sim.collisions import build_collision_model, sync_poses_kernel, crash_kernel
++from sim.load import make_load, load_step
++from sim.cables import CableSim
+ 
+ wp.init()
+ 
+@@ -101,6 +103,25 @@
+     else:
+         de_step = np.array([-0.05, 0.05, 0.0, 0.0], dtype=np.float32)
+         dr_pulse = np.array([0.0, 0.0, 0.05, -0.05], dtype=np.float32)
++elif TEST == "G":
++    # Load on 4 cables, no control: all fly along +x at the same speed, carriers on a cone (cable angle theta_c from
++    # the vertical) around the load. Speed and thrust are my level-flight estimate for aircraft + load share (test D scaled).
++    p_load0 = np.array([0.0, 0.0, 1000.0])
++    theta_c = np.radians(30.0)
++    b_np = np.array(LOAD_BOX["attach"])
++    out = b_np * [1.0, 1.0, 0.0]
++    out /= np.linalg.norm(out, axis=1)[:, None]                          # horizontal, from the load centre to the corner
++    T_cable = LOAD_BOX["m"] * g / (n_air * np.cos(theta_c))
++    EA = CABLE["E"] * np.pi * (CABLE["d"] / 2) ** 2
++    length = CABLE["L"] * (1.0 + T_cable / EA)                           # cable length under that tension
++    carriers = p_load0 + b_np + length * (np.sin(theta_c) * out + np.cos(theta_c) * np.array([0.0, 0.0, 1.0]))
++    p0_np = np.tile(carriers, (N_env, 1)).astype(np.float32)
++    n_lift = 1.0 + LOAD_BOX["m"] / (n_air * m)                           # lift needed / aircraft weight
++    v0_np = np.zeros((N, 3), dtype=np.float32)
++    v0_np[:, 0] = 34.4 * np.sqrt(n_lift)
++    T_np = np.full(N, 18.4 * n_lift, dtype=np.float32)
++    omega0_np = np.zeros((N, 3), dtype=np.float32)
++    R_np = np.stack([rot_y(-np.radians(0.28))] * N).astype(np.float32)   # nose at trim alpha, as test E
+ else:
+     T_np = np.zeros(N, dtype=np.float32)
+     omega0_np = np.array([[0.0, 2.0, 0.0],
+@@ -169,6 +190,17 @@
+ 
+ check_collisions(0)   # initial state
+ 
++# Load and cables (SIM_MODEL_NOTES.md §0.7, CABLE_SIMULATION_NOTES.md §12d). The cable force on a carrier is its f_ext.
++with_load = TEST == "G"
++if with_load:
++    load = make_load(LOAD_BOX, np.tile(p_load0, (N_env, 1)), v0_np.reshape(N_env, n_air, 3)[:, 0],
++                     np.stack([np.eye(3)] * N_env), n_steps, device)
++    cables = CableSim(CABLE, load, p, v, f_ext, v_hist, done, dt, g, m, device)
++    f_load_hist = wp.zeros((n_steps + 1, N_env, n_air), dtype=wp.vec3, device=device)
++    f_carrier_hist = wp.zeros((n_steps + 1, N_env, n_air), dtype=wp.vec3, device=device)
++    wp.copy(f_load_hist[0], load.f_cable)
++    wp.copy(f_carrier_hist[0], f_ext)
++
+ wp.copy(p_hist[0], p)
+ wp.copy(v_hist[0], v)
+ wp.copy(R_hist[0], R)
+@@ -188,6 +220,11 @@
+                 k, dt, g, m, T_min, T_max, rho, eps, I_B, I_B_inv, moment_coeffs, force_coeffs, delta_max],
+         device=device,
+     )
++    if with_load:
++        wp.launch(load_step, dim=N_env, inputs=[load, done, k, dt, g], device=device)
++        cables.step(k)
++        wp.copy(f_load_hist[k + 1], load.f_cable)
++        wp.copy(f_carrier_hist[k + 1], f_ext)
+     check_collisions(k + 1)   # contacts of the new state
+ 
+ wp.synchronize_device(device)
+@@ -244,6 +281,18 @@
+     for f in figs:
+         f.suptitle(f"{f.get_suptitle()} | env {e_plot}, aircraft {j_plot}")
+ 
++if with_load:
++    e_plot = plot_ids[0][0]
++    k_c = int(env_crash_step.numpy()[e_plot])
++    T_load = np.linalg.norm(f_load_hist.numpy()[:, e_plot], axis=2)      # tension at the load end, (n_steps + 1, n_air)
++    T_carrier = np.linalg.norm(f_carrier_hist.numpy()[:, e_plot], axis=2)
++    if k_c >= 0:
++        T_load[k_c + 1:] = T_carrier[k_c + 1:] = np.nan                  # no meaning after a crash (frozen environment)
++    p_h = load.p_hist.numpy()[:, e_plot]
++    fig = plotting.plot_load(t, p_h, load.v_hist.numpy()[:, e_plot], load.R_hist.numpy()[:, e_plot], T_load, T_carrier)
++    if k_c >= 0:
++        plotting.mark_crash([fig], k_c * dt, t[-1], "environment crashed", p_h[k_c])
++
+ if replay_ids:
+     replay(p_hist, R_hist, dt, replay_ids)
+ 
+--- a/codes/sim/load.py
++++ b/codes/sim/load.py
+@@ -1,5 +1,7 @@
++import numpy as np
+ import warp as wp
+ from .rotational import rotational_dynamics, so3_exp, phi_dot, orthonormalise
++from .params import inertia_box
+ 
+ # Load right-hand side (SIM_MODEL_NOTES.md §0.7): cable forces f_cable[e, i] (world) at b_load[i] (load body frame).
+ @wp.func
+@@ -95,4 +97,28 @@
+     L.p_hist[k + 1, e] = p_next
+     L.v_hist[k + 1, e] = v_next
+     L.R_hist[k + 1, e] = R_next
+-    L.omega_hist[k + 1, e] = omega_next
+\ No newline at end of file
++    L.omega_hist[k + 1, e] = omega_next
++
++
++# Fill a Load from its data (LOAD_BOX) and start state. p0, v0: (N_env, 3), R0: (N_env, 3, 3), world; starts without spin.
++def make_load(load, p0, v0, R0, n_steps, device):
++    N_env = len(p0)
++    I_np = inertia_box(load)
++    L = Load()
++    L.p = wp.array(np.asarray(p0, dtype=np.float32), dtype=wp.vec3, device=device)
++    L.v = wp.array(np.asarray(v0, dtype=np.float32), dtype=wp.vec3, device=device)
++    L.R = wp.array(np.asarray(R0, dtype=np.float32), dtype=wp.mat33, device=device)
++    L.omega = wp.zeros(N_env, dtype=wp.vec3, device=device)
++    L.b = wp.array(np.array(load["attach"], dtype=np.float32), dtype=wp.vec3, device=device)
++    L.f_cable = wp.zeros((N_env, len(load["attach"])), dtype=wp.vec3, device=device)
++    L.m = load["m"]
++    L.I_B = wp.mat33(I_np.astype(np.float32))
++    L.I_B_inv = wp.mat33(np.linalg.inv(I_np).astype(np.float32))
++    L.p_hist = wp.zeros((n_steps + 1, N_env), dtype=wp.vec3, device=device)
++    L.v_hist = wp.zeros((n_steps + 1, N_env), dtype=wp.vec3, device=device)
++    L.R_hist = wp.zeros((n_steps + 1, N_env), dtype=wp.mat33, device=device)
++    L.omega_hist = wp.zeros((n_steps + 1, N_env), dtype=wp.vec3, device=device)
++    wp.copy(L.p_hist[0], L.p)
++    wp.copy(L.v_hist[0], L.v)
++    wp.copy(L.R_hist[0], L.R)
++    return L

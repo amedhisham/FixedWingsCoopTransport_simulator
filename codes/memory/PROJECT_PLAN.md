@@ -252,7 +252,7 @@ Raised while specifying Modules 1–3 of `SIM_MODEL_NOTES.md`. Items already rec
 - **Parameter set adoption** (`SIM_MODEL_NOTES.md` Part C, C.3 and the C.4 issues). The repo Aerosonde set is the working candidate, **in use in the code since 2026-12-02** (moments, forces, I_B, m = 11 kg, ρ). The model is developed first, and the parameters are decided later. (Parked 2026-11-30.)
 
 - **Optimisation candidates (noted 2026-12-07; negligible now, revisit when profiling):**
-  - `air_data` is called twice at state k: once inside `derivatives` (stage 1) and once more in `step` to log
+  - `air_data` is called twice at state k: once inside `derivatives` (stage 1) and once more in `carrier_step` to log
     α, β, V_a for plotting. Alternative: let `derivatives` also return α, β (one call). Kept separate for now so
     `derivatives` stays the pure right-hand side. Possibly free already: `@wp.func` is inlined and the compiler may
     remove the repeated work (`WARP_NOTES.md` §5), not checked.
@@ -386,18 +386,34 @@ Not reported back (assumed fine or not discussed): D_ω drop, force decompositio
      **Implemented 2026-12-10** (detection only, no contact physics: `SIM_MODEL_NOTES.md` §0.4); ground crash
      test passes. The old "below z = 0" warning in `main.py` was removed (2026-12-10).
      **⚠ BEFORE TRUSTING ANY CLOSE-FORMATION RUN (decided 2026-12-10, to do as soon as aircraft fly close):**
-     (1) **aircraft–aircraft crash detection is NOT tested** (only ground); test it first, e.g. two aircraft on
+     (1) **aircraft–aircraft crash detection is NOT properly tested** (first hit seen 2026-12-12 in test G: two
+     wing tips, plausible: CoMs 2.94 m apart, span 2.9 m, d_crash 0.1 m); test it first, e.g. two aircraft on
      converging paths. (2) **Tunnelling:** checks are once per step; at ≈ 70 m/s head-on closing speed the aircraft
      move ≈ 0.7 m per step, more than the wing box (0.02 m thick) or the fuselage (0.12 m), so two aircraft can pass
      through each other between two checks and the crash is never seen. Fix to discuss then (swept check, or shapes
      inflated by the distance moved per step). Details: `SIM_MODEL_NOTES.md` §0.4 point 4.
    - c. *Tether:* Newton's cable model (VBD or other) as the cable between carriers and load; it returns the
      tension (ties to item 6).
+     **In progress (2026-12-10/11):** sizing in `SIM_MODEL_NOTES.md` §0.5; all experiments, findings (float32 ×
+     stiff cable), wrong hypotheses and options in `CABLE_SIMULATION_NOTES.md`. Working setup: nylon-like tether
+     (Dyneema tabled), Newton rod with 1 m segments, kinematic end segments, per-cable midpoint origin, λ readout
+     (≈ 1 % up to 90 m). Next: load as a 6-DoF body in our kernel, then the coupling loop (§12c there).
    - d. *Integration and runtime:* how our Warp kernels and Newton's solver step together, and measure the runtime
      cost against our fused kernel (professor: fine as long as it doesn't penalise runtime too much).
      Collisions measured 2026-12-10 (`codes/benchmarks/time_collisions.py`): ≈ +1 ms per step, launch-bound,
      roughly independent of N_env; decision: keep Newton's `collide()`. Parked optimisations (CUDA graphs first,
      `replicate`, memory): `WARP_NOTES.md` §8.
+   - e. *Load dynamics:* 6-DoF rigid body, equations and load agreed 2026-12-12 (`SIM_MODEL_NOTES.md` §0.7).
+     **To do later:** (1) aerodynamic drag on the load (needed once it moves or there is wind); (2) ground contact
+     of the load (start on the ground, lift-off, touchdown); until then touching the ground is a crash.
+   - f. *Coupling loop:* design in `CABLE_SIMULATION_NOTES.md` §12d (points 1–2 agreed 2026-12-12). **Parked:** cable
+     attachment on the carrier away from its CoM (extra torque on the carrier); at the CoM for now.
+     **Status 2026-12-12:** `sim/cables.py` complete and tested alone; `main.py` wiring tested on a copy
+     (`memory/pending_main_wiring.patch`, test "G"). To do next: apply it; load and cables in the replay; load in the
+     collision model (load–ground, load–aircraft, cables); runtime; slack → taut snap test; then control of the carriers.
+   - g. *Cable, to revisit:* (1) **PARKED: Young's modulus.** We use 3 GPa (bulk nylon); a measured nylon mooring rope is
+     0.8–0.9 GPa at low load, ≈ 3.1 GPa at high load (`CABLE_SIMULATION_NOTES.md` §12d point 7). (2) **Dissect the whole
+     cable + coupling part with the user**: full explanation in `CABLE_SIMULATION_NOTES.md` §13.
 3. **Benchmark search:** published experiments for a specific airframe (flight tests, wind tunnel, identified
    models), plug its numbers into our simulator and compare (§7.1b; candidate to check: Skywalker X8, NTNU).
    **Also collect single benchmark numbers** (published performance figures) and compare each one against our

@@ -98,7 +98,7 @@ Measured numbers are in `PROJECT_PLAN.md` §7.1 ("Launch overhead vs. GPU work")
 ## 7. Patterns and gotchas met while building Modules 1–3 (2026-12-01/02)
 
 - **Package layout:** `codes/sim/` is a package (empty `__init__.py`); inside it use relative imports
-  (`from .air_data import air_data`); the script `codes/main.py` uses absolute ones (`from sim.kernels import step`).
+  (`from .air_data import air_data`); the script `codes/main.py` uses absolute ones (`from sim.carrier_kernel import carrier_step`).
   `@wp.func`s from other files work in kernels (Warp compiles each file as its own module and links them). No
   `wp.init()` in package files.
 - **`@wp.func` can return several values** (`a, b = f(x)`), all value types. Arguments are single values (`vec3`,
@@ -139,9 +139,9 @@ GPU idle: launch-bound (§4). The overhead is paid **every step** (total grows w
 same), shared by all environments of that step.
 
 Candidates, in order of value:
-1. **CUDA graph capture (highest).** Record one whole step (our `step`, sync, `collide`, crash kernel, later the
+1. **CUDA graph capture (highest).** Record one whole step (our `carrier_step`, sync, `collide`, crash kernel, later the
    cable solver) once, replay it as one launch: removes most of the per-step launch overhead, which keeps paying in
-   long back-to-back RL episodes. Needed first: `step` takes `k` as a plain argument, and a recorded graph freezes
+   long back-to-back RL episodes. Needed first: `carrier_step` takes `k` as a plain argument, and a recorded graph freezes
    argument values, so `k` must move into a GPU array.
 2. **Build time: `replicate`.** `build_collision_model` adds every body and box in a Python loop (53 s at 4096
    environments, once per run). Build one world and let Newton copy it N times.

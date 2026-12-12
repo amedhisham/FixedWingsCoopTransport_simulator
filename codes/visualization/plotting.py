@@ -118,3 +118,13 @@ def mark_crash(figs, t_c, t_end, label, p_c):
                 ax.axvspan(t_c, t_end, color="r", alpha=0.1)
             ax.legend(loc="best", fontsize=8)
         f.suptitle(f"{f.get_suptitle()} | {label} at t = {t_c:.2f} s", color="r")
+
+# Load and cables of one environment. T_load, T_carrier: tension at each cable's two ends, shape (n_steps + 1, n_air).
+def plot_load(t, p, v, R, T_load, T_carrier, title="Load and cables"):
+    roll, pitch, yaw = (np.degrees(a) for a in euler_zyx(R))
+    return _panels(title, [
+        ("p - p(0) [m]", [(t, p[:, i] - p[0, i], "xyz"[i]) for i in range(3)]),
+        ("v [m/s]", [(t, v[:, i], "xyz"[i]) for i in range(3)]),
+        ("attitude [deg]", [(t, roll, "roll"), (t, pitch, "pitch"), (t, yaw, "yaw")]),
+        ("tension, load end [N]", [(t, T_load[:, i], f"cable {i}") for i in range(T_load.shape[1])]),
+        ("tension, carrier end [N]", [(t, T_carrier[:, i], f"cable {i}") for i in range(T_carrier.shape[1])])])

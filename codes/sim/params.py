@@ -92,3 +92,30 @@ def inertia_FLU(values):
                       [-values["Jxz"], 0.0,           values["Jz"] ]])
     T = np.diag([1.0, -1.0, -1.0])
     return T @ J_FRD @ T.T
+
+
+# Load: uniform solid box (SIM_MODEL_NOTES.md §0.7). Body axes at the CoM, up = +z.
+LOAD_BOX = {
+    "m": 10.0,
+    "half": (0.85, 0.85, 0.1),            # half-sides: box 1.7 x 1.7 x 0.2 m
+    "attach": [( 0.85,  0.85, 0.1),       # cable attachment points b_i: the 4 top corners
+               (-0.85,  0.85, 0.1),
+               (-0.85, -0.85, 0.1),
+               ( 0.85, -0.85, 0.1)],
+}
+
+# Solid cuboid inertia about its CoM: I_xx = m (b^2 + c^2) / 12, with full sides a, b, c
+def inertia_box(load):
+    a, b, c = (2.0 * h for h in load["half"])
+    return load["m"] / 12.0 * np.diag([b*b + c*c, a*a + c*c, a*a + b*b])
+
+# Cable: nylon-like (CABLE_SIMULATION_NOTES.md §12a). E is a bulk polymer value, not a rope value: to source, with d.
+CABLE = {
+    "L": 30.0,          # length [m]
+    "n_seg": 30,        # free segments, 1 m each
+    "d": 0.002,         # diameter [m]
+    "rho": 1140.0,      # density [kg/m^3]
+    "E": 3.0e9,         # Young's modulus [Pa]
+    "l_hold": 0.1,      # holder length [m]
+    "tau": 0.0045,      # damping time c/k [s]: ~2.8 % damping ratio, ballpark (CABLE_SIMULATION_NOTES.md §12d point 7)
+}

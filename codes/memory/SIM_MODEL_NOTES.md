@@ -2,7 +2,7 @@
 
 ## 0.1 Architecture
 
-- **One fused Warp kernel per time step** (`step` in `codes/sim/kernels.py`), one thread per **environment**,
+- **One fused Warp kernel per time step** (`carrier_step` in `codes/sim/carrier_kernel.py`), one thread per **environment**,
   looping over its aircraft (§0.3). Each module (and each shared block such as air data) is a `@wp.func`, an inlined
   device function traceable to its equations here and testable on its own; the kernel chains them. (Why: launch
   overhead and memory bandwidth, see `PROJECT_PLAN.md` §7.1 and `WARP_NOTES.md` §4–5.)
@@ -70,7 +70,7 @@ not as rotations about an axis, so they don't depend on axis directions. The FRD
 coefficients (C_m, C_n, …), the rates (q, r) and I_xz, not in α and β (Part C, C.4 issue 5).
 
 **Implementation:** `air_data(v_W, w_W, R, rho, eps)` in `codes/sim/air_data.py`, called once per aircraft at the
-top of the loop in the step kernel (`codes/sim/kernels.py`). Tested 2026-12-01: (20, 0, −2) m/s gives α = +5.71°; (20, 3, 0) gives β = −8.53°; V_a = 0 gives no NaN
+top of the loop in the step kernel (`codes/sim/carrier_kernel.py`). Tested 2026-12-01: (20, 0, −2) m/s gives α = +5.71°; (20, 3, 0) gives β = −8.53°; V_a = 0 gives no NaN
 and sets the flag.
 
 **Warp check:** no red flags. One mat33ᵀ·vec3, a length, a max, two atan2 and one sqrt per aircraft; no arrays inside.
@@ -103,6 +103,8 @@ and sets the flag.
   Why per environment: the coupling is a plain loop in one thread (no synchronisation between threads); still one
   fused kernel per step with intermediates in registers; and the per-aircraft `@wp.func`s are unchanged, since they
   act on one aircraft's value types whoever calls them. Without a load, the n aircraft simply don't interact.
+  **Update 2026-12-12:** the load has its own kernel `load_step` (one thread per environment, §0.7) instead of step 2
+  above: the cable forces now come from Newton and are fixed over the step, so there is no running sum to share.
 - **Layout test (free):** while aircraft don't interact, the same aircraft run as 1 environment with n aircraft and as
   n environments with 1 aircraft must give bit-for-bit identical results; any difference is an indexing bug.
 - **Trade-off, open (decide by measurement once the real kernels exist):** parallelism is N, not N × n. For small N
@@ -119,7 +121,7 @@ and sets the flag.
 ## 0.4 Collision detection (decided 2026-12-08; implemented 2026-12-10; ground crash test passes)
 
 **Status (2026-12-10):** code in `codes/sim/collisions.py` (`build_collision_model`, `sync_poses_kernel`,
-`record_contact`, `crash_kernel`), freeze block in `step` (`sim/kernels.py`, new arg `done` after `low_airspeed`),
+`record_contact`, `crash_kernel`), freeze block in `carrier_step` (`sim/carrier_kernel.py`, new arg `done` after `low_airspeed`),
 `AIRCRAFT_PARTS` in `sim/params.py` (meshes.py and main.py import it), wiring in `main.py` (`check_collisions(k_state)`
 before the loop with 0 and after each step with k + 1; end-of-run summary). Design gone through again with the user
 2026-12-10 (timing = state index k_state; one thread per contact slot applied to each aircraft involved; skip test).
@@ -128,7 +130,7 @@ Not `done[e] == 1` alone: a thread of the crash check itself may already see `do
 and would then drop its own aircraft's crash record. Not `done` combined with `env_crash_step` either: GPU threads do
 not guarantee the order in which another thread's writes become visible (`done = 1` could be seen before
 `env_crash_step = k_state`); `env_crash_step` alone reads either −1 or k_state during the crash check, both "carry on".
-`done` is read only by the `step` kernel.
+`done` is read only by the `carrier_step` and `load_step` kernels.
 **Ground crash test passes (2026-12-10):** test C (glide, T = 0, start speeds 20–40 m/s) from z = 100 m, 1 env × 4
 aircraft: aircraft 0 (20 m/s start, phugoid dive) detected as ground crash at state 728; its lowest box corner was at
 z = 0.154 m at state 727 (near miss, no crash) and −0.005 m at state 728 (first state with d ≤ d_crash); environment
@@ -159,7 +161,7 @@ detection only; its solvers are not used for the aircraft.
   **ground plane** at z = 0 added outside all worlds (shared, checked against every world). Kinematic–static and
   kinematic–kinematic pairs are checked (`include_static_kinematic_pairs`, default on).
 - Per step, in order:
-  1. our `step` kernel (RK4) → p, R; frozen environments skipped;
+  1. our `carrier_step` kernel (RK4) → p, R; frozen environments skipped;
   2. sync kernel → Newton `state.body_q` = (p, quat(R)) for each aircraft body;
   3. `pipeline.collide(state, contacts)` → contacts (touching or near shape pairs);
   4. our crash kernel → separation d per contact (point 4); d ≤ 0 → `crashed`, `done`, reason.
@@ -256,9 +258,23 @@ angle from the vertical (the paper's colatitude), N number of carriers, m_load l
 **L_lift** is the lift (written so it cannot be confused with the cable length L).
 Cable material (point 9): d cable diameter, A = π d²/4 cross-section, ℓ_seg segment length in Newton.
 - **E, Young's modulus [Pa]:** stiffness of the material under stretching. Stress = E · strain, T/A = E · ΔL/L, so a
-  cable stretches by **ΔL = T L / (E A)**. **EA [N]** is the axial stiffness of the cable; per Newton segment the
-  stretch spring is k = EA / ℓ_seg [N/m]. Example: Dyneema (high-strength rope fibre) E ≈ 100 GPa (rough), d = 3 mm
-  → A = 7.1 mm², EA ≈ 7 × 10⁵ N; 100 N over 30 m stretches it ≈ 4 mm. E sets the cable's "spring" between aircraft
+  cable stretches by **ΔL = T L / (E A)**, i.e. it acts as a spring of stiffness **k = EA / L** [N/m]
+  (source for the stiffness relation, given by the user: TU Delft OCW, Materiaalkunde 1, chapter 5 slides,
+  https://ocw.tudelft.nl/wp-content/uploads/Materiaalkunde_1_slides_chapter5.pdf). **EA [N]** is the axial stiffness.
+  Per Newton segment: the n_seg joints are springs **in series**, and n equal springs k in series give k/n; for the
+  chain to stretch like the whole cable, k/n_seg = EA/L, so **k = EA/ℓ_seg** (my step). Example with the sourced
+  Dyneema values below: E ≈ 110 GPa, d = 3 mm → A = 7.1 mm², EA ≈ 7.8 × 10⁵ N; 100 N over 30 m stretches it ≈ 4 mm.
+  **Dyneema SK78 sources (2026-12-11):** fibre modulus 110–114 GPa and tenacity 3.3–3.4 GPa (DSM Dyneema technical
+  brochure, SK78-2640 / SK78-1760, https://www.dyneema.com/media/gfanjy0v/dyn338-sk80-technical-brochure-artwork-visual.pdf;
+  table layout garbled in the extract, to confirm against the official SK78 datasheet); specific gravity 0.97,
+  i.e. density ≈ 970 kg/m³ (supplier sheet, https://cdn1.shipserv.com/ShipServ/pages/supplierDetailId-651c40f800f6ff84c1b91849/SupplierAdditionalDocuments/67fea9759938e21a1f231604.pdf);
+  3 mm 12-strand SK78 rope breaking load: Marlow D12 78 average 995 kg (≈ 9.8 kN), minimum 855 kg (≈ 8.4 kN)
+  (https://shop.marlowropes.com/d12-78-3mm-white-100mr-ty0049); Gleistein DynaOne HS 11.8 kN spliced, 13.1 kN
+  straight (https://www.gleistein.com/en/geo-marine-rope/dynaone-hs); LIROS D-Pro 950 daN ≈ 9.5 kN
+  (https://www.liros.com/catalog/en/d-pro-3mm-p1853/).
+  ⚠ These are **fibre** values; a braided **rope** is less stiff than its fibre (the strands are twisted and not
+  the whole circle is fibre), so the rope's EA should eventually come from a rope datasheet (load–elongation curve),
+  not fibre E × π d²/4. Fine for the experiments. E sets the cable's "spring" between aircraft
   and load, hence its fastest vibrations and the time step needed.
 - **ν, Poisson's ratio [–]:** how much the material gets thinner when stretched (sideways strain / axial strain),
   typically 0.3–0.5. With E it gives the shear modulus G = E / (2(1 + ν)) [Pa], used by Newton for the shear and
@@ -406,6 +422,10 @@ their airframe with the method above (φ = 45°, θ = 60°, margin 1.2): V_s = 1
 
 ## 0.6 Newton cable: first experiments (scratch, 2026-12-10; OPEN, to come back to)
 
+> **2026-12-11: superseded in part. All later experiments, the real cause of the tension error (float32 position
+> resolution × a stiff cable, not the mass ratio), the readouts and the open options are in
+> `codes/memory/CABLE_SIMULATION_NOTES.md`.** The experiment-1 numbers and API lessons below remain valid.
+
 Script: `codes/experiments/cable_exp1_hang.py` (copied from scratch 2026-12-10; exploratory, to be rewritten when
 the cable work resumes.
 
@@ -426,11 +446,12 @@ the cable work resumes.
 Tension read from the solver's joint reaction (`solver.joint_lambda_lin`), equal to stretch × stiffness. Everything
 is at rest (v = 0) but the forces are not at the static equilibrium; more iterations move the error, do not remove
 it; the slope along the cable is wrong too (≈ 10 N top-to-bottom instead of 2 N). Positions are fine to the mm.
-**The tension is not trustworthy yet, and tension is what goes back to the aircraft.** My guess, not checked: the
+**The tension is not trustworthy yet, and tension is what goes back to the aircraft.** My guess at the time (WRONG, see CABLE_SIMULATION_NOTES.md §7): the
 mass ratio (load 10 kg vs. 7 g per segment, ≈ 1450×), which iterative solvers like VBD handle badly (see VBD below).
 
 **Choices made by me in the experiment (to revisit with the user):**
-1. **Material "Dyneema-like"** (d = 3 mm, density 970 kg/m³, E ≈ 100 GPa, rough values from memory, not sourced):
+1. **Material "Dyneema-like"** (d = 3 mm, density 970 kg/m³, E ≈ 100 GPa; the experiment used my rough values;
+   sourced values since 2026-12-11 in §0.5 symbols: E ≈ 110–114 GPa fibre, density 970 kg/m³):
    my choice, a common high-strength rope fibre. Newton has **no material library**: it takes numbers only (radius,
    density via the shape config, and E with ν or G, or the rigidities EA, EI, kGA, GJ directly). In the experiment
    the stretch stiffness was given directly as k = EA/ℓ_seg; bend stiffness 0 (a rope, not a rod).
@@ -492,7 +513,8 @@ AVBD: Giles et al., SIGGRAPH 2025; not checked).**
 - **Diameter chosen offline:** the thinnest cable whose breaking load is well above the expected tension, with a
   margin for dynamic peaks (snap loads when a slack cable goes taut; rope practice uses factors of roughly 5–10,
   from memory, not sourced). Strength grows with d², drag only with d, so thinner is better as long as it holds.
-- Rough Dyneema figures (from memory, not sourced): 3 mm breaks at ≈ 7–9 kN, 1 mm at ≈ 1 kN. With the 10 kg test
+- Dyneema breaking loads: 3 mm SK78 rope ≈ 8.4–13 kN depending on maker and test (sourced, §0.5 symbols); 1 mm
+  ≈ 1 kN (my scaling by d², not sourced). With the 10 kg test
   load (≈ 100 N) even 1 mm has a large margin: the 3 mm of the experiment is oversized.
 - **Cable drag cannot be neglected even for thin cables** (D_cable ≈ ½ ρ C_D d V² L/3, §0.5 point 7; V = 22 m/s,
   L = 35 m, C_D ≈ 1):
@@ -510,6 +532,37 @@ AVBD: Giles et al., SIGGRAPH 2025; not checked).**
 load mass; if the mass ratio is the cause, consider reading the force on the aircraft another way (e.g. from the
 motion of the load and the top segment) instead of the solver's λ; (2) moving anchor on the 50 m circle at 22 m/s
 (the real case): cable shape and tension; (3) runtime with CUDA graphs.
+
+## 0.7 Load dynamics (agreed and implemented 2026-12-12; not validated; `main.py` wiring: CABLE_SIMULATION_NOTES §12)
+
+**Code.** `codes/sim/load.py`: `load_derivatives` (the equations below), struct `Load` (state, cable forces, constants and
+histories in one kernel argument), kernel `load_step` (same RK4 as the carriers, §2.6; freeze when `done`, §0.4).
+`LOAD_BOX` and `inertia_box` in `sim/params.py`. Separate kernel, not inside `carrier_step`: the cable forces are fixed
+over the step, so the order of the two updates does not matter, and the load can be tested alone. Measured with a
+stand-in for the carrier kernel: the extra launch costs ≈ 0.5 µs per step up to 512 environments, ≈ 6 µs at 4096,
+against ≈ 1 ms per step with collisions; to re-time with the real kernel. Test script: `codes/experiments/load_test.py`.
+
+**Model.** One load per environment, a 6-DoF rigid body. State: p_L, v_L (world), R_L (body → world), ω_L (body);
+body-frame origin at the load's CoM. Cable i is attached at a constant point b_i (load body frame) and pulls on the
+load with the force f_i (world frame); it passes on no moment.
+- Translation: v̇_L = g + (1/m_L) Σ f_i
+- Rotation: ω̇_L = I_L⁻¹ ( Σ b_i × (R_Lᵀ f_i) − ω_L × I_L ω_L )
+- Attachment point in the world (for the cable ends): a_i = p_L + R_L b_i, ȧ_i = v_L + R_L (ω_L × b_i)
+
+Newton–Euler equations. Same wrench as the group's moving-load paper (`References/p2025ut_non_stop_carriers_moving_load.pdf`:
+dynamics eqs. 5–6, wrench and grasp matrix eqs. 7–8; attachment kinematics cf. eqs. 1–2).
+
+**Load used.** Uniform solid box, m_L = 10 kg, sides 1.7 × 1.7 × 0.2 m (also its collision shape); n = 4 attachments at
+the top corners b_i = (±0.85, ±0.85, +0.1) m, i.e. 1.2 m horizontally from the CoM (the attachment radius of van Goor's
+second simulation). Inertia, solid cuboid with sides a, b, c: I_xx = m(b² + c²)/12, I_yy = m(a² + c²)/12,
+I_zz = m(a² + b²)/12 → 2.44, 2.44, 4.82 kg·m².
+
+**Left out for now (to do, `PROJECT_PLAN.md` §8.0 item 2e):** aerodynamic drag on the load; ground contact (the load
+starts in the air; touching the ground counts as a crash).
+
+**Checks agreed, before any cable is connected:** (1) no forces: free fall z = −½ g t²; (2) four vertical forces m_L g/4:
+stays at rest; (3) same forces, small tilt: CoM at rest, load rocks with period 2π √(I_xx/(m_L g h)) ≈ 3.13 s, with
+h = 0.1 m the height of the attachment plane above the CoM.
 
 ---
 ---
@@ -709,7 +762,7 @@ per-coefficient rule), and there is one sign rule (T on vectors). It also makes 
   moment equations verbatim, m_FRD = q̄ S (b C_ℓ, c̄ C_m, b C_n) (eq. 12 without D_ω), τ = T m_FRD. Switching from
   coefficient flips to the sandwich gave bit-identical results (as expected). The rate terms use V = max(V_a, ε). The dynamic pressure is called `qbar` inside, since q is also the
   pitch rate.
-- `codes/sim/kernels.py`: new input u (δ_a, δ_e, δ_r) per aircraft, clamped once to ±delta_max (placeholder 0.5 rad
+- `codes/sim/carrier_kernel.py`: new input u (δ_a, δ_e, δ_r) per aircraft, clamped once to ±delta_max (placeholder 0.5 rad
   each, unsourced) before use, so the future B&M force model sees the same saturated deflections.
 - Checks so far: with ρ = 0, test B is bit-identical to before (wiring OK); with air on, the aircraft feel strong
   aerodynamic moments (expected). **Not yet validated numerically or physically**: tests C1/C2 parked in
@@ -906,7 +959,7 @@ do. **[ ] To confirm with professor** (with the general FRD→FLU rule, Part C i
 
 **Implemented:** `rotational_dynamics` (eq. 3 → ω̇, slots for τ_aero, τ_prop, τ_ext; τ_prop = τ_ext = 0 passed by the
 kernel), `so3_exp`, `orthonormalise`, and `aero_torque` (Module 1, B&M via the sandwich since 2026-12-02, §1.3c), all
-in `codes/sim/rotational.py`; wired into the `step` kernel: ω and R are now state, updated by explicit Euler
+in `codes/sim/rotational.py`; wired into the `carrier_step` kernel (then called `step`): ω and R are now state, updated by explicit Euler
 (ω_{k+1} = ω_k + Δt ω̇_k) and Lie–Euler (R_{k+1} = orthonormalise(R_k exp(Δt[ω_k]×))). Placeholder I_B as in §2.2.
 `codes/main.py` has a switch `TEST = "A" | "B"`.
 
@@ -1337,7 +1390,7 @@ Moot since §3.6: C_Yβ is used in FRD via the sandwich (§1.3b).
 - `codes/sim/params.py`: `MomentCoeffs`, `ForceCoeffs` (`@wp.struct`, FRD numbers as printed), `AEROSONDE_FRD` (one
   dict, repo values; since 2026-12-07 also m, J_x, J_y, J_z, J_xz and the DUMMY limits, C.4c),
   `coeffs_from_dict(struct_type, values)`, `inertia_FLU(values)` (I_B = T J_FRD Tᵀ).
-- `codes/sim/kernels.py`: the single `step` kernel, per-aircraft order as in §0.1. **The integrator (RK4 since 2026-12-07) lives only here**, plus the
+- `codes/sim/carrier_kernel.py`: the carrier kernel `carrier_step` (renamed 2026-12-12 from `kernels.py` / `step`), per-aircraft order as in §0.1. **The carriers' integrator (RK4 since 2026-12-07) lives only here** (the load's, same scheme, in `sim/load.py`), plus the
   `derivatives` func (the right-hand side, called once per stage).
   Kernel arguments, in order: state p, v, R, ω; inputs T, u, f_ext, w; recording p_hist, v_hist, R_hist, omega_hist
   (n_steps + 1 samples); diagnostics acc_hist, omega_dot_hist, alpha_hist, beta_hist, V_a_hist (n_steps samples,

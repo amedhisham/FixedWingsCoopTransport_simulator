@@ -22,7 +22,7 @@ def derivatives(v: wp.vec3, R: wp.mat33, omega: wp.vec3,
     return p_dot, v_dot, omega_dot, V_a
 
 @wp.kernel
-def step(
+def carrier_step(
     p: wp.array2d(dtype=wp.vec3),
     v: wp.array2d(dtype=wp.vec3),
     R: wp.array2d(dtype=wp.mat33),

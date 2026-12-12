@@ -1,5 +1,5 @@
 # Runtime of collision detection (SIM_MODEL_NOTES.md §0.4 point 6, PROJECT_PLAN §8.0 item 2d).
-# Per step: A = our step kernel only, B = step + check_collisions (sync -> Newton collide -> crash kernel).
+# Per step: A = carrier_step kernel only, B = step + check_collisions (sync -> Newton collide -> crash kernel).
 # Setup copied from main.py (no tests, plots, replay). All aircraft in level trim flight at 1000 m, at the corners of
 # a 2 km box: no crash, nothing close, so this measures the cost of CHECKING (broad phase every step, narrow phase
 # almost never). Close formation will cost more; measure again then.
@@ -7,7 +7,7 @@
 import time
 import numpy as np
 import warp as wp
-from sim.kernels import step
+from sim.carrier_kernel import carrier_step
 from sim.params import AEROSONDE_FRD, MomentCoeffs, ForceCoeffs, coeffs_from_dict, inertia_FLU, AIRCRAFT_PARTS
 from sim.collisions import build_collision_model, sync_poses_kernel, crash_kernel
 
@@ -112,7 +112,7 @@ def check_collisions(S, k_state):        # as in main.py
 
 
 def step_once(S, k):                      # as in main.py
-    wp.launch(step, dim=S["N_env"],
+    wp.launch(carrier_step, dim=S["N_env"],
               inputs=[S["p"], S["v"], S["R"], S["omega"], S["T"], S["u"], S["f_ext"], S["w"],
                       S["p_hist"], S["v_hist"], S["R_hist"], S["omega_hist"],
                       S["acc_hist"], S["omega_dot_hist"], S["alpha_hist"], S["beta_hist"], S["V_a_hist"],

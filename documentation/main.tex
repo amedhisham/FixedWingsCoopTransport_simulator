@@ -1,5 +1,6 @@
 \documentclass{article}
 \usepackage{graphicx} % Required for inserting images
+\usepackage{hyperref} 
 
 \title{p2026ut-optimal-non-stop-traj-Ahmed-Hisham}
 
@@ -27,6 +28,7 @@
         ground and aircraft--aircraft contacts, near misses recorded, a crashed environment is stopped while the
         others continue. Cost about 1\,ms per step (vs. approx. 0.5 ms for everything else) , roughly independent of the number of
         environments. Launch overhead is the main bottleneck, but it can be optimized using cuda graphs.
+  \item Repo: \href{https://github.com/amedhisham/FixedWingsCoopTransport_simulator}{FixedWingsCoopTransport\_simulator}
 \end{itemize}
 
 \subsection{In progress}
@@ -34,8 +36,8 @@
   \item \textbf{Tether with Newton's cable model}: first experiment (hanging cable with a load) is stable and the
         load position is correct, but the computed cable tension is off by 5--15\%; under investigation. How accurate do we want this to be?
   \item \textbf{Rough cable-length sizing} from the minimum turn radius (stall speed, bank limit): first
-        experiments at 30m, 60\,m as a worst case.
-  \item \textbf{Coupling}: Reviewing Sofia's simulink 
+        experiments at 30m, can increase to 60\,m(potentially even more?). Still need to go through the math more rigorously.
+  \item \textbf{Coupling}: Reviewed Sofia's simulink 
 \end{itemize}
 
 \subsection{Next}
@@ -48,6 +50,7 @@
   \item Inverse controller: desired trajectory to thrust and control inputs (the one from the paper is more restrictive but stays for sure in the model-valid regions, maybe beneficial to allow end to end control in some situations? especially during exploration).
   \item Runtime and memory optimisations (e.g. CUDA graphs).
 \end{itemize}
+
 
 
 \end{document}
