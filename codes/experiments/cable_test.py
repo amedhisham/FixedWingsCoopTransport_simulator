@@ -83,7 +83,7 @@ def decay(y, T):
 s_eq = (m * g / n + W / 2) / k_cable                                     # stretch at rest
 w_fix = np.sqrt(n * k_cable / m)
 w_free = np.sqrt(k_cable * (n / m + 1 / m_c))
-w_rock = np.sqrt((n * k_cable * 0.85 ** 2 + m * g * 0.1) / I_np[0, 0])
+w_rock = np.sqrt((n * k_cable * b_np[0, 1] ** 2 + m * g * 0.1) / I_np[0, 0])
 np.set_printoptions(precision=3, suppress=True)
 
 r = run(10.0, stretch=(s_eq, 0.5 * s_eq))                                # env 0 at rest, env 1 bouncing: independent?

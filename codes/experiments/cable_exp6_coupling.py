@@ -255,7 +255,7 @@ tau = CABLE["tau"]
 s_eq = (m * g / n + W / 2) * L_c / EA                                 # stretch at equilibrium
 w_fix = np.sqrt(n * k_cable / m)                                      # bounce, carriers fixed
 w_free = np.sqrt(k_cable * (n / m + 1 / m_c))                         # bounce, carriers free
-w_rock = np.sqrt((n * k_cable * 0.85 ** 2 + m * g * 0.1) / I_np[0, 0])
+w_rock = np.sqrt((n * k_cable * b_np[0, 1] ** 2 + m * g * 0.1) / I_np[0, 0])
 
 print("1. at rest, vertical cables (expected 24.5 N on the load, 25.6 N on the carrier)")
 r = simulate(0, s_eq, 10.0, tau=tau)

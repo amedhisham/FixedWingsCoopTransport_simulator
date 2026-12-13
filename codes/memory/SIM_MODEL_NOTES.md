@@ -533,7 +533,7 @@ load mass; if the mass ratio is the cause, consider reading the force on the air
 motion of the load and the top segment) instead of the solver's λ; (2) moving anchor on the 50 m circle at 22 m/s
 (the real case): cable shape and tension; (3) runtime with CUDA graphs.
 
-## 0.7 Load dynamics (agreed and implemented 2026-12-12; not validated; `main.py` wiring: CABLE_SIMULATION_NOTES §12)
+## 0.7 Load dynamics (agreed and implemented 2026-12-12; not validated; in `main.py` since 2026-12-13, tests "G", "H")
 
 **Code.** `codes/sim/load.py`: `load_derivatives` (the equations below), struct `Load` (state, cable forces, constants and
 histories in one kernel argument), kernel `load_step` (same RK4 as the carriers, §2.6; freeze when `done`, §0.4).
@@ -552,17 +552,19 @@ load with the force f_i (world frame); it passes on no moment.
 Newton–Euler equations. Same wrench as the group's moving-load paper (`References/p2025ut_non_stop_carriers_moving_load.pdf`:
 dynamics eqs. 5–6, wrench and grasp matrix eqs. 7–8; attachment kinematics cf. eqs. 1–2).
 
-**Load used.** Uniform solid box, m_L = 10 kg, sides 1.7 × 1.7 × 0.2 m (also its collision shape); n = 4 attachments at
-the top corners b_i = (±0.85, ±0.85, +0.1) m, i.e. 1.2 m horizontally from the CoM (the attachment radius of van Goor's
-second simulation). Inertia, solid cuboid with sides a, b, c: I_xx = m(b² + c²)/12, I_yy = m(a² + c²)/12,
-I_zz = m(a² + b²)/12 → 2.44, 2.44, 4.82 kg·m².
+**Load used (changed 2026-12-13, user: wide load).** Uniform solid box, m_L = 10 kg, sides **5 × 5 × 0.2 m** (also its
+collision shape later); n = 4 attachments at the top corners b_i = (±2.5, ±2.5, +0.1) m. Reason: carriers (wingspan 2.9 m)
+can fly straight above their attachment points without touching. Inertia, solid cuboid with sides a, b, c:
+I_xx = m(b² + c²)/12 = 10 (5² + 0.2²)/12 = **20.87**, I_yy the same, I_zz = m(a² + b²)/12 = **41.67 kg·m²** (computed by
+`inertia_box`). Until 2026-12-12 the box was 1.7 × 1.7 × 0.2 m (2.44, 2.44, 4.82 kg·m²; corners 1.2 m from the centre as in
+van Goor's second simulation): numbers of that date (rocking test 3.13 s, test G at 30°) belong to the small load.
 
 **Left out for now (to do, `PROJECT_PLAN.md` §8.0 item 2e):** aerodynamic drag on the load; ground contact (the load
 starts in the air; touching the ground counts as a crash).
 
 **Checks agreed, before any cable is connected:** (1) no forces: free fall z = −½ g t²; (2) four vertical forces m_L g/4:
-stays at rest; (3) same forces, small tilt: CoM at rest, load rocks with period 2π √(I_xx/(m_L g h)) ≈ 3.13 s, with
-h = 0.1 m the height of the attachment plane above the CoM.
+stays at rest; (3) same forces, small tilt: CoM at rest, load rocks with period 2π √(I_xx/(m_L g h)) (≈ 9.16 s;
+3.13 s with the old small load), h = 0.1 m the height of the attachment plane above the CoM.
 
 ---
 ---
@@ -1399,6 +1401,14 @@ Moot since §3.6: C_Yβ is used in FRD via the sandwich (§1.3b).
   set by the crash kernel, §0.4); scalars k, dt, g, m, T_min, T_max, ρ, ε; I_B, I_B⁻¹; moment_coeffs, force_coeffs;
   delta_max. **Freeze block (2026-12-08):** if done[e] = 1, the thread copies p, R into p_hist, R_hist at k + 1, writes
   NaN to v_hist, omega_hist (k + 1) and to the diagnostics (k), and returns without integrating.
+- `codes/sim/load.py` (§0.7, 2026-12-12): `load_derivatives`, struct `Load` (state, cable forces, constants, histories), kernel
+  `load_step` (RK4, one thread per environment), `make_load` (fills the struct; host side). `LOAD_BOX`, `inertia_box` in
+  `params.py`.
+- `codes/sim/cables.py` (`CABLE_SIMULATION_NOTES.md` §12d, §13): host side `build_cables` and the class `CableSim` (build,
+  start-up, CUDA graph, `step(k)`, `shape()` for the replay); GPU side struct `Cables`, kernels `update_ends` (new ends, moving
+  origin), `move_holders` (per substep, cubic path), `read_forces` (λ + damping, pull only), `correct_velocities`; funcs `cubic`,
+  `anchor_velocity`, `joint_force`, `pull_only`. `CABLE` in `params.py`. The cables write the carriers' `f_ext` directly.
+- **Order per step in `main.py` with a load:** `carrier_step` → `load_step` → `cables.step(k)` → `check_collisions(k + 1)`.
 - `codes/sim/collisions.py` (§0.4): `build_collision_model` (Newton model: one kinematic body per aircraft with the
   `AIRCRAFT_PARTS` boxes, one world per environment, shared ground plane, gap = d_warn; tables body_of, env_of,
   air_of), `sync_poses_kernel` (p, R → Newton body_q), `record_contact` and `crash_kernel` (d per contact, crash /
@@ -1406,7 +1416,8 @@ Moot since §3.6: C_Yβ is used in FRD via the sandwich (§1.3b).
 - `codes/visualization/` (plots, meshes, Rerun replay: PROJECT_PLAN §9.8) and `codes/benchmarks/time_collisions.py`
   (runtime of the collision check, `WARP_NOTES.md` §8).
 - `codes/main.py`: the run script: host-side arrays (inputs and test cases), launch loop, low-airspeed warning;
-  switch `TEST = "A" | … | "F"` for the initial conditions (C glide, D thrust levels, E banking, F elevator/rudder,
+  switch `TEST = "A" | … | "H"` for the initial conditions (C glide, D thrust levels, E banking, F elevator/rudder, G load on
+  cables in straight flight, H the same with climb and bank,
   PROJECT_PLAN §7.1b); inputs as host-side schedules `T_sched` (n_steps, N) and `u_sched` (n_steps, N, 3), uploaded
   to the GPU arrays T, u in the launch loop only when a row changes; ρ = 0 switches aerodynamics off; collision detection (`check_collisions(k_state)`: before the
   loop with 0, after each step with k + 1) and the end-of-run crash / near-miss summary (since 2026-12-10; replaces

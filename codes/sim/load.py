@@ -1,5 +1,7 @@
 import warp as wp
 from .rotational import rotational_dynamics, so3_exp, phi_dot, orthonormalise
+import numpy as np
+from .params import inertia_box
 
 # Load right-hand side (SIM_MODEL_NOTES.md §0.7): cable forces f_cable[e, i] (world) at b_load[i] (load body frame).
 @wp.func
@@ -96,3 +98,26 @@ def load_step(L: Load, done: wp.array(dtype=int), k: int, dt: float, g: float):
     L.v_hist[k + 1, e] = v_next
     L.R_hist[k + 1, e] = R_next
     L.omega_hist[k + 1, e] = omega_next
+
+# Fill a Load from its data (LOAD_BOX) and start state. p0, v0: (N_env, 3), R0: (N_env, 3, 3), world; starts without spin.
+def make_load(load, p0, v0, R0, n_steps, device):
+    N_env = len(p0)
+    I_np = inertia_box(load)
+    L = Load()
+    L.p = wp.array(np.asarray(p0, dtype=np.float32), dtype=wp.vec3, device=device)
+    L.v = wp.array(np.asarray(v0, dtype=np.float32), dtype=wp.vec3, device=device)
+    L.R = wp.array(np.asarray(R0, dtype=np.float32), dtype=wp.mat33, device=device)
+    L.omega = wp.zeros(N_env, dtype=wp.vec3, device=device)
+    L.b = wp.array(np.array(load["attach"], dtype=np.float32), dtype=wp.vec3, device=device)
+    L.f_cable = wp.zeros((N_env, len(load["attach"])), dtype=wp.vec3, device=device)
+    L.m = load["m"]
+    L.I_B = wp.mat33(I_np.astype(np.float32))
+    L.I_B_inv = wp.mat33(np.linalg.inv(I_np).astype(np.float32))
+    L.p_hist = wp.zeros((n_steps + 1, N_env), dtype=wp.vec3, device=device)
+    L.v_hist = wp.zeros((n_steps + 1, N_env), dtype=wp.vec3, device=device)
+    L.R_hist = wp.zeros((n_steps + 1, N_env), dtype=wp.mat33, device=device)
+    L.omega_hist = wp.zeros((n_steps + 1, N_env), dtype=wp.vec3, device=device)
+    wp.copy(L.p_hist[0], L.p)
+    wp.copy(L.v_hist[0], L.v)
+    wp.copy(L.R_hist[0], L.R)
+    return L

@@ -1,7 +1,7 @@
 import numpy as np
 import warp as wp
 import newton
-from .meshes import aircraft_mesh, ground_mesh, ground_grid, towers_mesh
+from .meshes import aircraft_mesh, ground_mesh, ground_grid, towers_mesh, load_mesh
 
 # 3D replay of recorded flights with Newton's viewer (PROJECT_PLAN.md §9.8). Host side, not part of the simulator.
 
@@ -34,7 +34,9 @@ def draw_scene(viewer, device, center=(1000.0, 1000.0), half_size=5000.0, grid_s
 # Replay recorded states in Rerun: each aircraft as the simple mesh at its recorded pose, plus its body axes
 # (x nose red, y left wing green, z up blue). Every `every`-th step is drawn; `scale` enlarges the mesh for
 # overview shots only (1 = true size). Opens the native Rerun app, which stays open after the script ends.
-def replay(p_hist, R_hist, dt, ids, every=10, scale=1.0, axis_len=1.0):
+def replay(p_hist, R_hist, dt, ids, every=10, scale=1.0, axis_len=1.0,
+           load=None, cable_shapes=None):
+    
     device = p_hist.device
     es = [e for e, j in ids]                       # selected environments
     js = [j for e, j in ids]                       # selected aircraft
@@ -56,6 +58,17 @@ def replay(p_hist, R_hist, dt, ids, every=10, scale=1.0, axis_len=1.0):
                     wp.array(tris.ravel(), dtype=wp.int32, device=device), color=(0.8, 0.8, 0.85), hidden=True)
     scales = wp.full(1, wp.vec3(scale, scale, scale), dtype=wp.vec3, device=device)
 
+    # load of each shown environment (load: the Load struct, cable_shapes: CableSim.shape() every `every` steps)
+    envs = sorted(set(es))
+    if load is not None:
+        pts_L, tris_L = load_mesh()
+        viewer.log_mesh("/load_mesh", wp.array(pts_L, dtype=wp.vec3, device=device),
+                        wp.array(tris_L.ravel(), dtype=wp.int32, device=device), color=(0.85, 0.5, 0.15), hidden=True)
+        xf_L = wp.empty((*load.p_hist.shape, 1), dtype=wp.transform, device=device)
+        wp.launch(poses_kernel, dim=xf_L.shape, device=device,
+                  inputs=[load.p_hist.reshape(xf_L.shape), load.R_hist.reshape(xf_L.shape), xf_L])
+        xf_L = xf_L.numpy()[:, :, 0]
+
     # body-axis line colours: per aircraft x red, y green, z blue
     axis_colors = wp.array(np.tile(np.eye(3), (n_inst, 1)), dtype=wp.vec3, device=device)
 
@@ -76,5 +89,14 @@ def replay(p_hist, R_hist, dt, ids, every=10, scale=1.0, axis_len=1.0):
         ends = starts + axis_len * np.transpose(Rk, (0, 2, 1)).reshape(-1, 3)   # + columns of R = body axes
         viewer.log_lines("/body_axes", wp.array(starts, dtype=wp.vec3, device=device),
                          wp.array(ends, dtype=wp.vec3, device=device), axis_colors, width=0.02)
+        if load is not None:
+            for e in envs:
+                viewer.log_instances(f"/load/env{e}", "/load_mesh",
+                                     wp.array(xf_L[k, e:e + 1], dtype=wp.transform, device=device), scales, None, None)
+                pts_c = cable_shapes[k // every][e]                  # (n_air, n_seg + 2, 3)
+                viewer.log_lines(f"/cables/env{e}",
+                                 wp.array(pts_c[:, :-1].reshape(-1, 3), dtype=wp.vec3, device=device),
+                                 wp.array(pts_c[:, 1:].reshape(-1, 3), dtype=wp.vec3, device=device),
+                                 (0.95, 0.85, 0.2), width=0.03)
         viewer.end_frame()
     return viewer

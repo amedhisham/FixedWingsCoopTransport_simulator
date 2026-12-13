@@ -95,13 +95,14 @@ def inertia_FLU(values):
 
 
 # Load: uniform solid box (SIM_MODEL_NOTES.md §0.7). Body axes at the CoM, up = +z.
+# Wide (5 m) so that carriers (wingspan 2.9 m) can fly straight above their attachment points.
 LOAD_BOX = {
     "m": 10.0,
-    "half": (0.85, 0.85, 0.1),            # half-sides: box 1.7 x 1.7 x 0.2 m
-    "attach": [( 0.85,  0.85, 0.1),       # cable attachment points b_i: the 4 top corners
-               (-0.85,  0.85, 0.1),
-               (-0.85, -0.85, 0.1),
-               ( 0.85, -0.85, 0.1)],
+    "half": (2.5, 2.5, 0.1),              # half-sides: box 5 x 5 x 0.2 m
+    "attach": [( 2.5,  2.5, 0.1),         # cable attachment points b_i: the 4 top corners
+               (-2.5,  2.5, 0.1),
+               (-2.5, -2.5, 0.1),
+               ( 2.5, -2.5, 0.1)],
 }
 
 # Solid cuboid inertia about its CoM: I_xx = m (b^2 + c^2) / 12, with full sides a, b, c

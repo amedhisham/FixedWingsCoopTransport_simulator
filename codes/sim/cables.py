@@ -153,6 +153,15 @@ def joint_force(j: int, b: int, c: float, lam: wp.array(dtype=wp.vec3), X_p: wp.
     return wp.quat_rotate(q, lam[j]) + c * v_open
 
 
+# A cable can pull but not push: zero the force if it points against the cable direction (load -> carrier), which is
+# the axis (+z) of the end segment.
+@wp.func
+def pull_only(f: wp.vec3, segment: wp.transform):
+    t = wp.quat_rotate(wp.transform_get_rotation(segment), wp.vec3(0.0, 0.0, 1.0))
+    if wp.dot(f, t) < 0.0:
+        return wp.vec3(0.0, 0.0, 0.0)
+    return f
+
 # Once per step, after the substeps: cable forces on the load (f_load) and on the carriers (f_carrier), world.
 @wp.kernel
 def read_forces(C: Cables, lam: wp.array(dtype=wp.vec3), X_p: wp.array(dtype=wp.transform),
@@ -162,9 +171,10 @@ def read_forces(C: Cables, lam: wp.array(dtype=wp.vec3), X_p: wp.array(dtype=wp.
     e, i = wp.tid()
     b = C.first_body[e, i]
     j = C.first_joint[e, i]
-    f_load[e, i] = joint_force(j, b, C.c_joint, lam, X_p, X_c, body_q, body_qd)
-    f_carrier[e, i] = -joint_force(j + C.n_seg, b + C.n_seg, C.c_joint, lam, X_p, X_c, body_q, body_qd)
-
+    f_a = joint_force(j, b, C.c_joint, lam, X_p, X_c, body_q, body_qd)
+    f_c = joint_force(j + C.n_seg, b + C.n_seg, C.c_joint, lam, X_p, X_c, body_q, body_qd)
+    f_load[e, i] = pull_only(f_a, body_q[b + 1])                  # first free segment
+    f_carrier[e, i] = -pull_only(f_c, body_q[b + C.n_seg])        # last free segment
 
 # Once per step, after read_forces: velocity correction (§12d 6), v += dt/2 (f_new - f_old) / m, for the load and its
 # carriers. The step used f_old throughout; this replaces it by the average of f_old and f_new.
@@ -236,7 +246,18 @@ class CableSim:
         self.f_carrier_old = wp.zeros(self.dim, dtype=wp.vec3, device=device)
 
         self.start_up(T_settle)
-
+    # World points along every cable, load end -> carrier end, for the replay: (N_env, n_air, n_seg + 2, 3).
+    # Crashed environments keep their last shape, moved to where the load stopped.
+    def shape(self):
+        q = self.states[0].body_q.numpy()[:, :3].reshape(*self.dim, -1, 3)
+        x = q + self.C.o.numpy()[:, :, None, :]
+        crashed = self.done.numpy() == 1
+        if crashed.any():
+            last = self.last_shape[crashed]
+            x[crashed] = last + (self.C.a1.numpy()[crashed] - last[:, :, 0])[:, :, None, :]
+        self.last_shape = x
+        return x.copy()
+    
     # One step of the cables: new ends, 10 Newton substeps, new forces
     def cable_step(self):
         wp.copy(self.f_load_old, self.L.f_cable)

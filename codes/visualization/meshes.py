@@ -1,5 +1,5 @@
 import numpy as np
-from sim.params import AIRCRAFT_PARTS
+from sim.params import AIRCRAFT_PARTS, LOAD_BOX
 
 # Aircraft shape for the 3D replay (PROJECT_PLAN.md §9.8): simple boxes in body (FLU) axes, for looks only.
 # To be swapped for a proper 3D model later; only this file changes.
@@ -27,7 +27,10 @@ def combine_meshes(parts):
 
 def aircraft_mesh():
     return combine_meshes(AIRCRAFT_PARTS)
-    
+
+def load_mesh():
+    return combine_meshes([((0.0, 0.0, 0.0), LOAD_BOX["half"])])
+
 # Static reference scene for the replay: ground slab at z = 0, grid lines, and random towers (looks only).
 # All sizes in metres, world axes (z up). `center` = (x, y) of the scene centre.
 def ground_mesh(center, half_size, thickness=1.0):

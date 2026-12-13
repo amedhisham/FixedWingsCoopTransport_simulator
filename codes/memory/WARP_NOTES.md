@@ -121,6 +121,23 @@ Measured numbers are in `PROJECT_PLAN.md` §7.1 ("Launch overhead vs. GPU work")
 - **ρ = 0 is a cheap regression knob:** it zeroes all aerodynamic forces and torques, so any new aero wiring must
   reproduce the no-air results bit for bit.
 
+**Added 2026-12-12/13 (load and cables):**
+- **Kernel or function?** A `@wp.func` only runs inside a kernel; a kernel is what Python launches. Separate kernels are needed when
+  something from Python must run in between (Newton's solver), when the number of repetitions differs (once per step vs per
+  substep), or when one thread needs the finished results of several others (the load needs all 4 cable forces: a second
+  kernel starts only after the first has finished).
+- **What an extra launch costs** (stand-in kernel ≈ 31–56 µs + load kernel, GTX 1650): ≈ 0.5 µs up to 512 environments, ≈ 6 µs at
+  4096. The CPU prepares the next launch while the GPU is still busy, so the overhead is hidden; it only shows when the GPU
+  has nothing to do (Newton's `collide()`, §8). CUDA graphs did not change this case.
+- **Structs can hold arrays:** `@wp.struct` with `wp.array` fields = one kernel argument; writing `L.p[e] = ...` changes the
+  real array. Used for `Load` and `Cables`.
+- **CUDA graphs:** run once before capturing (compiles, allocates); captured argument VALUES are frozen, array contents are not;
+  so the step index k stays outside the cable graph (`correct_velocities` is launched separately).
+- **float32 drift:** adding a small, constant v·Δt to a large position rounds the same way every step: 117 mm in 20 s at
+  z ≈ 1000 m, v_z = 6 m/s.
+- **Rerun replay:** "Failed to find Rerun Viewer executable in PATH" appears when the venv's python is called directly without
+  activating the venv.
+
 ## 8. Optimisation (parked; revisit when profiling the full simulator)
 
 Measured 2026-12-10 on the laptop (GTX 1650, 4 GB), `codes/benchmarks/time_collisions.py`: 4 aircraft per

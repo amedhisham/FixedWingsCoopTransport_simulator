@@ -356,6 +356,42 @@ and plotted once at the end.
 
 ---
 
+### 7.3 Index of everything parked or tabled by the user (checked against the conversation 2026-12-13)
+
+One line each; the details are where the pointer says. Not decisions, only "come back to this".
+
+| parked item | when | details |
+|---|---|---|
+| **Cables and load** | | |
+| Young's modulus of the cable (3 GPa now) | 12-12 | §8.0 item 2g |
+| dissect the whole cable + coupling part together | 12-12 | `CABLE_SIMULATION_NOTES.md` §13 |
+| cable attached away from the carrier's CoM | 12-12 | §8.0 item 2f |
+| bobbing of the carriers (user: will think about it) | 12-13 | CABLE §12e point 2, §12f B1 |
+| Dyneema cable: two cables, elastic catenary, λ + D, ... | 12-11 | CABLE §6, §12a |
+| slack → taut snap test; cable collisions; slack and break flags | 12-11 | CABLE §12c item 3, §12f |
+| ground contact of the load (take-off, landing) | 12-12 | §8.0 item 2e |
+| sourced nylon damping and diameter | 12-12 | CABLE §12d point 7, §13.15 |
+| **Collisions** | | |
+| aircraft–aircraft test and tunnelling, before close formation | 12-10 | §8.0 item 2b |
+| collision boxes derived from the airframe numbers | 12-08 | `SIM_MODEL_NOTES.md` §0.4 point 3 |
+| **For the professor (pending discussion)** | | |
+| role of the inverse controller | 12-10 | §8.0 item 5, §8.1 |
+| cable length and system sizing | 12-10 | §8.1, `SIM_MODEL_NOTES.md` §0.5 |
+| **Performance** | | |
+| CUDA graph of the whole step, `replicate`, GPU memory, double `air_data` call | 12-10 | `WARP_NOTES.md` §8, §7.1 |
+| **Validation and parameters** | | |
+| test campaign / automated test rig, mavsim comparison | 12-02 | §7.1b, §8.0 item 4 |
+| dummy limits (T_max, deflections), parameter set, stall speed / C_L,max | 12-01 … 12-10 | `SIM_MODEL_NOTES.md` C.4c, §8.0 item 3 |
+| energy/momentum checks in the code ("chunk 36") | 12-02 | §7.1 |
+| float32 drift of positions | 12-01 | §7.1, CABLE §13.14 |
+| propeller torque τ_prop = 0 | 12-01 | `SIM_MODEL_NOTES.md` §2.3 |
+| **Plots and replay** | | |
+| plots of aero forces and moments, saturation flags | 12-07 | §7.1b |
+| FLU / FRD option for plotted angles | 12-07 | §7.1b |
+| telling overlapping environments apart; a proper 3D aircraft model | 12-08 | §9.8 |
+| crashed aircraft turns red | 12-08 | `SIM_MODEL_NOTES.md` §0.4 point 1 |
+
+
 ## 8. Open questions
 
 ### 8.0 Professor meeting 2026-12-03: outcomes (as reported by the user)
@@ -397,7 +433,7 @@ Not reported back (assumed fine or not discussed): D_ω drop, force decompositio
      **In progress (2026-12-10/11):** sizing in `SIM_MODEL_NOTES.md` §0.5; all experiments, findings (float32 ×
      stiff cable), wrong hypotheses and options in `CABLE_SIMULATION_NOTES.md`. Working setup: nylon-like tether
      (Dyneema tabled), Newton rod with 1 m segments, kinematic end segments, per-cable midpoint origin, λ readout
-     (≈ 1 % up to 90 m). Next: load as a 6-DoF body in our kernel, then the coupling loop (§12c there).
+     (≈ 1 % up to 90 m). **Done 2026-12-13:** load, coupling loop, `main.py`, replay (items 2e, 2f).
    - d. *Integration and runtime:* how our Warp kernels and Newton's solver step together, and measure the runtime
      cost against our fused kernel (professor: fine as long as it doesn't penalise runtime too much).
      Collisions measured 2026-12-10 (`codes/benchmarks/time_collisions.py`): ≈ +1 ms per step, launch-bound,
@@ -408,11 +444,19 @@ Not reported back (assumed fine or not discussed): D_ω drop, force decompositio
      of the load (start on the ground, lift-off, touchdown); until then touching the ground is a crash.
    - f. *Coupling loop:* design in `CABLE_SIMULATION_NOTES.md` §12d (points 1–2 agreed 2026-12-12). **Parked:** cable
      attachment on the carrier away from its CoM (extra torque on the carrier); at the CoM for now.
-     **Status 2026-12-12:** `sim/cables.py` complete and tested alone; `main.py` wiring tested on a copy
-     (`memory/pending_main_wiring.patch`, test "G"). To do next: apply it; load and cables in the replay; load in the
-     collision model (load–ground, load–aircraft, cables); runtime; slack → taut snap test; then control of the carriers.
+     **Status 2026-12-13:** wired into `main.py` (test "G"); wide load 5 × 5 m; findings in `CABLE_SIMULATION_NOTES.md` §12e
+     (carriers pulled together without control; carriers bob on their cables, an aircraft-model effect; cables clamped to
+     pull only). Load and cables are in the replay. **TO DO NEXT, in this order (user, 2026-12-13):
+     (1) aerodynamic drag on the load and (2) drag on the cables (TOP PRIORITY)**; then: load in the collision model
+     (load–ground, load–aircraft, cables); slack → taut snap test; runtime; control of the carriers.
+     Reason seen in test "H" (climb + banked turn, same commands for all carriers, no control): the load swings out to 75°
+     and its swing hardly dies out, because nothing but the cables acts on it.
+     **First numbers and worries for the drag, and the full list of open problems: `CABLE_SIMULATION_NOTES.md` §12f.** Main
+     worry: the 5 × 5 m panel weighs only 10 kg; as a solid body at 40 m/s it would feel ≈ 1000 N or more (its thrust budget is
+     ≈ 4 × 23 N). What the load is aerodynamically must be discussed first.
    - g. *Cable, to revisit:* (1) **PARKED: Young's modulus.** We use 3 GPa (bulk nylon); a measured nylon mooring rope is
-     0.8–0.9 GPa at low load, ≈ 3.1 GPa at high load (`CABLE_SIMULATION_NOTES.md` §12d point 7). (2) **Dissect the whole
+     0.8–0.9 GPa at low load, ≈ 3.1 GPa at high load (`CABLE_SIMULATION_NOTES.md` §12d point 7). It matters for the
+     bobbing of the carriers (§12e: growth 0.15 /s at 3 GPa, 0.05 at 1 GPa). (2) **Dissect the whole
      cable + coupling part with the user**: full explanation in `CABLE_SIMULATION_NOTES.md` §13.
 3. **Benchmark search:** published experiments for a specific airframe (flight tests, wind tunnel, identified
    models), plug its numbers into our simulator and compare (§7.1b; candidate to check: Skywalker X8, NTNU).

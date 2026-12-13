@@ -2,11 +2,13 @@ import numpy as np
 import warp as wp
 import warnings
 from sim.carrier_kernel import carrier_step
-from sim.params import AEROSONDE_FRD, MomentCoeffs, ForceCoeffs, coeffs_from_dict, inertia_FLU, AIRCRAFT_PARTS
+from sim.params import AEROSONDE_FRD, MomentCoeffs, ForceCoeffs, coeffs_from_dict, inertia_FLU, AIRCRAFT_PARTS,LOAD_BOX, CABLE
 import matplotlib.pyplot as plt
 from visualization import plotting
 from visualization.replay import replay
 from sim.collisions import build_collision_model, sync_poses_kernel, crash_kernel
+from sim.load import make_load, load_step
+from sim.cables import CableSim
 
 wp.init()
 
@@ -16,9 +18,14 @@ N_env = 1
 n_air = 4
 N = N_env * n_air
 dt = 0.01
-T_end = 60.0
+T_end = 30.0
 n_steps = int(round(T_end / dt))
 g = 9.81
+
+replay_ids = [(0, 0), (0, 1), (0, 2), (0, 3)]   # (environment, aircraft) pairs to replay in 3D; [] = no replay
+replay_every = 10                                # one replay frame every 10 steps (0.1 s)
+
+plot_ids = []   # (environment, aircraft) pairs to plot
 
 # Airframe: every aircraft parameter comes from this one dict (PROJECT_PLAN §7.1). Swap it to change airframe.
 airframe = AEROSONDE_FRD
@@ -45,7 +52,7 @@ box_corners = np.array([[0.0, 0.0], [0.0, 2000.0], [2000.0, 0.0], [2000.0, 2000.
 assert n_air == 4, "start layout written for 4 aircraft per environment"
 p0_np = np.zeros((N, 3), dtype=np.float32)
 p0_np[:, :2] = np.tile(box_corners, (N_env, 1))
-p0_np[:, 2] = 100.0
+p0_np[:, 2] = 1000.0
 
 v0_np = np.zeros((N, 3), dtype=np.float32)
 v0_np[:, 0] = np.linspace(10.0, 25.0, N)
@@ -60,7 +67,7 @@ def rot_y(phi):
 theta_up = np.radians([90.0, 30.0, 0.0, 0.0])
 R_np = np.stack([rot_y(-th) for th in theta_up]).astype(np.float32)
 
-TEST = "C"   # "A": static R, Module 3 thrust. "B": rotation. "C": glide. "D": thrust levels. "E": banking (PROJECT_PLAN §7.1b).
+TEST = "H"   # "A": static R, Module 3 thrust. "B": rotation. "C": glide. "D": thrust levels. "E": banking (PROJECT_PLAN §7.1b).
 
 if TEST == "A":
     T_np = np.array([m * g, 50.0, -50.0, 2.0e6], dtype=np.float32)
@@ -101,6 +108,25 @@ elif TEST in ("E", "F"):
     else:
         de_step = np.array([-0.05, 0.05, 0.0, 0.0], dtype=np.float32)
         dr_pulse = np.array([0.0, 0.0, 0.05, -0.05], dtype=np.float32)
+elif TEST in ("G", "H"):
+       # Load on 4 cables, no control: all fly along +x at the same speed, carriers on a cone (cable angle theta_c from
+    # the vertical) around the load. Speed and thrust are my level-flight estimate for aircraft + load share (test D scaled).
+    p_load0 = np.array([0.0, 0.0, 1000.0])
+    theta_c = np.radians(0.0)
+    b_np = np.array(LOAD_BOX["attach"])
+    out = b_np * [1.0, 1.0, 0.0]
+    out /= np.linalg.norm(out, axis=1)[:, None]                          # horizontal, from the load centre to the corner
+    T_cable = LOAD_BOX["m"] * g / (n_air * np.cos(theta_c))
+    EA = CABLE["E"] * np.pi * (CABLE["d"] / 2) ** 2
+    length = CABLE["L"] * (1.0 + T_cable / EA)                           # cable length under that tension
+    carriers = p_load0 + b_np + length * (np.sin(theta_c) * out + np.cos(theta_c) * np.array([0.0, 0.0, 1.0]))
+    p0_np = np.tile(carriers, (N_env, 1)).astype(np.float32)
+    n_lift = 1.0 + LOAD_BOX["m"] / (n_air * m)                           # lift needed / aircraft weight
+    v0_np = np.zeros((N, 3), dtype=np.float32)
+    v0_np[:, 0] = 34.4 * np.sqrt(n_lift)
+    T_np = np.full(N, 18.4 * n_lift, dtype=np.float32)
+    omega0_np = np.zeros((N, 3), dtype=np.float32)
+    R_np = np.stack([rot_y(-np.radians(0.28))] * N).astype(np.float32)   # nose at trim alpha, as test E       
 else:
     T_np = np.zeros(N, dtype=np.float32)
     omega0_np = np.array([[0.0, 2.0, 0.0],
@@ -122,6 +148,9 @@ if TEST in ("E", "F"):
     u_sched[k_on:k_off, :, 0] = da_pulse     # aileron pulse
     u_sched[k_on:, :, 1] = de_step           # elevator step, held to the end (k_on: = from k_on onwards)
     u_sched[k_on:k_off, :, 2] = dr_pulse     # rudder pulse
+elif TEST == "H":
+    T_sched[int(round(1.0 / dt)):] *= 2.0                                     # from 1 s: double thrust -> climb
+    u_sched[int(round(10.0 / dt)):int(round(11.0 / dt)), :, 0] = 0.02           # 5-6 s: aileron pulse -> bank right
 
 p = wp.array(p0_np.reshape(N_env, n_air, 3), dtype=wp.vec3, device=device)
 v = wp.array(v0_np.reshape(N_env, n_air, 3), dtype=wp.vec3, device=device)
@@ -169,6 +198,20 @@ def check_collisions(k_state):
 
 check_collisions(0)   # initial state
 
+# Load and cables (SIM_MODEL_NOTES.md §0.7, CABLE_SIMULATION_NOTES.md §12d). The cable force on a carrier is its f_ext.
+with_load = TEST in ("G", "H")
+
+load, cable_shapes = None, None
+if with_load:
+    load = make_load(LOAD_BOX, np.tile(p_load0, (N_env, 1)), v0_np.reshape(N_env, n_air, 3)[:, 0],
+                     np.stack([np.eye(3)] * N_env), n_steps, device)
+    cables = CableSim(CABLE, load, p, v, f_ext, v_hist, done, dt, g, m, device)
+    cable_shapes = [cables.shape()]                                      # for the replay, every replay_every steps
+    f_load_hist = wp.zeros((n_steps + 1, N_env, n_air), dtype=wp.vec3, device=device)
+    f_carrier_hist = wp.zeros((n_steps + 1, N_env, n_air), dtype=wp.vec3, device=device)
+    wp.copy(f_load_hist[0], load.f_cable)
+    wp.copy(f_carrier_hist[0], f_ext)
+
 wp.copy(p_hist[0], p)
 wp.copy(v_hist[0], v)
 wp.copy(R_hist[0], R)
@@ -188,6 +231,14 @@ for k in range(n_steps):
                 k, dt, g, m, T_min, T_max, rho, eps, I_B, I_B_inv, moment_coeffs, force_coeffs, delta_max],
         device=device,
     )
+    if with_load:
+        wp.launch(load_step, dim=N_env, inputs=[load, done, k, dt, g], device=device)
+        cables.step(k)
+        wp.copy(f_load_hist[k + 1], load.f_cable)
+        wp.copy(f_carrier_hist[k + 1], f_ext)
+        if replay_ids and (k + 1) % replay_every == 0:
+            cable_shapes.append(cables.shape())
+
     check_collisions(k + 1)   # contacts of the new state
 
 wp.synchronize_device(device)
@@ -209,8 +260,6 @@ for e, j in np.argwhere(np.isfinite(nm).any(axis=0)):
 # ============================================================
 # PLOTS (host side, one aircraft at a time): PROJECT_PLAN.md §7.1b
 # ============================================================
-plot_ids = [(0, 0), (0, 1)]   # (environment, aircraft) pairs to plot
-replay_ids = []   # (environment, aircraft) pairs to replay in 3D; [] = no replay
 
 t = dt * np.arange(n_steps + 1)  # state samples
 t_d = t[:-1]                     # diagnostics and inputs (one per step)
@@ -244,7 +293,20 @@ for e_plot, j_plot in plot_ids:
     for f in figs:
         f.suptitle(f"{f.get_suptitle()} | env {e_plot}, aircraft {j_plot}")
 
+if with_load and plot_ids:
+    e_plot = plot_ids[0][0]
+    k_c = int(env_crash_step.numpy()[e_plot])
+    T_load = np.linalg.norm(f_load_hist.numpy()[:, e_plot], axis=2)      # tension at the load end, (n_steps + 1, n_air)
+    T_carrier = np.linalg.norm(f_carrier_hist.numpy()[:, e_plot], axis=2)
+    if k_c >= 0:
+        T_load[k_c + 1:] = T_carrier[k_c + 1:] = np.nan                  # no meaning after a crash (frozen environment)
+    p_h = load.p_hist.numpy()[:, e_plot]
+    fig = plotting.plot_load(t, p_h, load.v_hist.numpy()[:, e_plot], load.R_hist.numpy()[:, e_plot], T_load, T_carrier)
+    if k_c >= 0:
+        plotting.mark_crash([fig], k_c * dt, t[-1], "environment crashed", p_h[k_c])
+
 if replay_ids:
-    replay(p_hist, R_hist, dt, replay_ids)
+    replay(p_hist, R_hist, dt, replay_ids, every=replay_every,
+        load=load, cable_shapes=cable_shapes)
 
 plt.show()

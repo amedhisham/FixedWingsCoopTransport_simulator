@@ -529,25 +529,120 @@ the 60° cone, then moving carriers. Run so far with a prototype of the loop (`c
   highest mean loads (EA 4754 kN): a real nylon rope is up to ≈ 3× softer than our bulk E = 3 GPa at low load. PARKED
   (user, 2026-12-12): keep 3 GPa, decide with the material sourcing.
 
-## 12. Where we are (2026-12-11, before context compaction)
+## 12e. First runs with the real carriers: findings (2026-12-13)
 
-**Update 2026-12-12: load dynamics done, coupling loop design in §12d; all points agreed; now writing `codes/sim/cables.py` chunk by chunk.** Working cable setup: Newton rod (VBD), nylon-like tether (§12a),
-**1 m segments**, kinematic end segments (§6.2), per-cable midpoint origin (§6.1), 10 substeps, 20 iterations, CUDA
-graph, end forces = λ at the end joints + damping (§12d point 7). Dyneema-specific options (§6.3–6.7: λ + D, two cables, elastic
-catenary, ...) tabled. Written in `sim/cables.py`: `build_cables`, `Cables`,
-`update_ends`, `cubic`, `move_holders`, `read_forces`, `correct_velocities` (chunks 1–4). Chunk 5, the Python class
-`CableSim` (build, start-up, CUDA graph, one call per step). **`sim/cables.py` is complete (typed by the user
-2026-12-12) and passes `experiments/cable_test.py`** (7 cases, numbers as in §13.14).
-**Wiring into `main.py`: written and tested on a copy, saved as `memory/pending_main_wiring.patch`** (new test "G",
-`make_load` in `sim/load.py`, load plot). If `main.py` has no test "G", it is not applied yet: the user types it, or
-`git apply codes/memory/pending_main_wiring.patch` from the repo root. Delete the patch file once done.
-**First run with the real carriers (test G on the copy, 2026-12-12):** 4 Aerosondes + 10 kg load, cone 30°, all along +x at
-38.1 m/s, NO control: tensions start at 28.3 N (expected m_L g/(4 cos 30°) = 28.3); the cables pull the carriers together
-(nothing steers them apart), the load tilts, and aircraft 1 and 2 touch wing tips at 4.90 s: detected as an
-aircraft–aircraft crash. The load's velocity change matches the average cable force + gravity to 4 × 10⁻⁶ m/s per step.
-Test C without load stays bit-identical. Runs without a crash need control of the carriers (inverse controller, pending).
-Not yet done: slack → taut
-snap, cable drag, collisions, flags; material values to source (rope E, diameter per load).
+Test G in `main.py`: 4 Aerosondes + load, all along +x at 38.1 m/s, fixed thrust and zero deflections (**no control**).
+
+**1. Cables at 30°: the carriers are pulled together and crash** (4.90 s small load, 5.49 s wide load). Not a bug: the inward
+pull T sin 30° = 14 N (10 N sideways → 0.91 m/s² on 11 kg) has nothing against it; 10 m to go → √(2·10/0.91) ≈ 4.7 s. The
+rear pair is pulled forward (faster, higher, cables stay tight), the front pair backward. To hold position a carrier
+would have to bank outward by ≈ 6° (atan 14/133), which needs a controller.
+
+**2. Cables vertical, wide load: flies, but the carriers start bobbing on their cables.** The two diagonal pairs move up
+and down against each other at 0.70 Hz; the amplitude grows at ≈ 0.15–0.20 /s from noise, visible after ≈ 25 s, and
+stops growing after ≈ 40 s at tensions between 0 and ≈ 54 N.
+- *Not the frozen-force problem of §12d point 6:* same kind of growth (0.15 vs 0.20 /s) with half the time step, where that
+  error would give half the rate; and that error is corrected.
+- *It is in the aircraft model + spring (mine).* Linear model of one carrier (height z, climb speed w, nose-up angle θ, pitch
+  rate q; γ = w/V the path angle, α = θ − γ) with the cable as a spring k = EA/L and damper c = τk:
+  m ẇ = L_α α + L_q q − k z − c w; J_y q̇ = M_α α + M_q q, with the B&M coefficients at 38.5 m/s.
+  Result: **+0.145 /s at 0.76 Hz** (measured 0.15–0.20 /s, 0.70 Hz). Without the cable: stable.
+- *Mechanism.* An aircraft points its nose into the airflow like a weather vane. While it bobs, the nose follows the path but,
+  because of its pitch inertia, swings ≈ 8 % too far (θ/γ = 1.08 in the model). So on the way up the nose is a little too
+  high and the lift pushes up a little more; on the way down the reverse: the lift pushes along with the motion every
+  time, like pushing a swing. The energy comes from the airflow (the thrust).
+- *Why the cable damping does not stop it:* it does take energy out, but too little: lift feeds +0.23 /s, cable damping
+  (2.8 %) removes 0.06 /s, net ≈ +0.15 /s. Point 6 fixed a numerical error, point 7 added the rope's small real damping; this
+  is a third, different thing: physics of our aircraft model.
+- *What changes it (linear model):* softer cable: 0.05 /s at E = 1 GPa, 0.016 at 0.3 GPa; pitch damping C_mq × 2 → stable
+  (−0.07 /s); slower flight → worse (0.23 /s at 20 m/s).
+- *Is it real?* Unknown. B&M leaves out the pitch damping from the changing angle of attack (C_mα̇, downwash delay at the
+  tail; from memory, not sourced), which would add damping; and no control loop is active. To check with the benchmark
+  airframe and once the carriers are controlled.
+
+**3. The cable model can push: clamped (user, 2026-12-13).** In strong bobbing one cable end reached −12 N. A real cable
+cannot push; our chain of 1 m sticks needs a moment to fold, and pushes until then. Fix in `read_forces`: if the end force
+points against the cable direction (load → carrier = axis of the end segment), it is set to **zero** on the load and on the
+carrier (`pull_only`). Applied to the total force λ + damping. With it, 90 s of test G: minimum exactly 0, all 7 cases of
+`cable_test.py` unchanged.
+- What the clamp does not do: inside Newton the stiff chain still pushes for a moment before folding, so the cable's own
+  shape in those instants is not realistic. Slack → taut still needs its own test.
+
+**4. Test "H": climb and bank (2026-12-13).** Same start as G (vertical cables, wide load); ALL carriers get the same commands
+at the same time, so they fly parallel paths and keep their spacing without control. Runs on a copy, 24 s, no crash:
+| commands | result |
+|---|---|
+| thrust × 2 from 1 s | climb in waves (aircraft's slow phugoid motion): climb rate 0 → 11 m/s at 12 s → 2 m/s at 22 s; load lags up to ≈ 18° behind |
+| + aileron 0.05 rad, 5–6 s | bank 32° at 6 s, growing by itself to 57° at 24 s (spiral, nobody levels the wings); load swings out to **75°** at 10.4 s, then 32–75°; tensions 23–62 N; spacing 4.1–5.4 m |
+| + aileron 0.1 rad and elevator −0.03 rad | bank 72°; load swings ABOVE the carriers (132°), cables slack and snapping, peaks 409 N: spectacular, not to be trusted |
+- Check of the swing: steady turn, tan θ = V·(turn rate)/g → 52° (14–24 s average); simulated average 57°. Plausible (the turn
+  is not steady, and the load flies its own circle).
+- **The user's chosen version** (in `main.py`): thrust × 2 from 1 s, aileron **0.02 rad from 10 to 11 s**, `T_end = 30`: gentler,
+  "this one is nice". (The comment on that line still says 5–6 s.)
+- How to edit: `T_sched[start:end]`, `u_sched[start:end, :, i]` with i = 0 aileron, 1 elevator, 2 rudder; step = seconds/Δt.
+
+**5. Replay (2026-12-13, typed by the user).** Load = orange box, cables = yellow lines through 32 points each
+(`CableSim.shape()`, recorded every `replay_every` = 10 steps). The drawn cable ends are within 5 cm of the bodies (half a
+holder). Crashed environments: last shape kept, moved to where the load stopped (up to ≈ 0.6 m from the carriers).
+User: cables "look very rigid": expected while taut (8 cm stretch on 30 m; a tension of 25 N against 1 N of weight leaves
+almost no sag); sag appears only near slack.
+
+## 12f. Open problems and worries (state 2026-12-13, all in one place)
+
+**A. Before and while adding drag (next task).** Orders of magnitude, mine, NOT agreed, coefficients from memory:
+dynamic pressure ½ρV² at 5 / 10 / 20 / 40 m/s = 16 / 63 / 254 / 1015 Pa.
+1. **⚠ The wide load is huge for its weight.** 5 × 5 × 0.2 m, 10 kg (98 N). At 40 m/s, as a solid panel: front edge
+   (1 m², C_D ≈ 1) ≈ 1000 N; friction on both faces (C_f ≈ 0.005) ≈ 250 N; broadside (25 m², C_D ≈ 1.2) ≈ 30 000 N. The
+   carriers' thrust is ≈ 23 N each. As a solid panel it would be blown away like a kite in tests G and H. The shape was
+   chosen for geometry only (room for the wings). The aerodynamic area has to be discussed first (e.g. what the load
+   really is, and at what speed it moves in the mission: the carriers circle, the load is nearly still).
+2. **⚠ Cable drag is large too in straight flight:** 2 mm × 30 m, C_D ≈ 1, fully across the flow at 40 m/s ≈ 61 N per cable
+   (3.8 N at 10 m/s), against a tension of ≈ 25 N and a cable weight of 1 N: the cables would trail far behind. (On the
+   circular orbit the speed falls to ≈ 0 at the load: factor 1/3, §0.5 point 7 of `SIM_MODEL_NOTES.md`.)
+3. So tests G and H (everything at 38 m/s) will look completely different with drag, and their thrust has to be re-estimated.
+4. Where it can go in the code (checked: what exists; not designed yet): load → `load_derivatives`, evaluated at every RK4
+   stage like the carriers' aero; cables → an external force on each free segment before each Newton substep (after
+   `clear_forces()`); segment velocities in Newton are world velocities (the moving origin only shifts positions). Wind: the
+   carriers already have a wind input `w`.
+5. Drag also removes energy: it should damp the load's swing, and perhaps the bobbing (user's intuition). To test, not assumed.
+
+**B. Problems without a solution yet.**
+1. **Bobbing of the carriers on taut cables** (point 2 above): physics of our aircraft model as far as checked; whether a
+   real aircraft does it is unknown. Depends on E, pitch damping, speed, control, drag. User: will think about it later.
+2. **Slack → taut snap:** never tested. The chain of 1 m sticks pushes briefly before folding (only the end forces are
+   clamped); peaks like 409 N are not trustworthy. RL may exploit it.
+3. **No control:** without it carriers are pulled together when the cables lean (point 1), banks grow, climbs oscillate.
+   Inverse controller: pending discussion with the professor.
+4. **Damping set by Newton shifts the tension** (sag 0.76 instead of 0.57 N); we avoid it by adding the damping ourselves; the
+   cause is probably float32, not proven (§12d point 7).
+5. **Force noise** ≈ 0.1–0.25 N when flying at 1000 m; source probably the float32 world positions, not proven.
+
+**C. Known gaps.**
+1. The load and the cables are NOT in the collision check: the load can pass through the ground or an aircraft unnoticed.
+2. Aircraft–aircraft detection seen working twice (tests G at 30°), never tested on purpose; tunnelling not fixed (§0.4).
+3. No tension limit: a cable never breaks (§0.6 of `SIM_MODEL_NOTES.md`: to flag like a collision).
+4. `build_cables` refuses a slack start.
+5. Runtime of the full loop with cables not measured. `build_cables` is a Python loop over every cable: slow for thousands
+   of environments (same remedy as for the collision model: `replicate`, WARP_NOTES §8).
+6. After a crash Newton keeps running the frozen environment's cables: its forces are meaningless (not plotted).
+7. **Small bug, not fixed:** `CableSim.shape()` uses `self.last_shape`, which does not exist yet if an environment is already
+   crashed at the very first call (carriers overlapping at t = 0) → AttributeError. Fix: create it in `__init__`.
+8. Nothing here is validated against real data; material values (E, diameter, damping) are ballpark or parked.
+
+**D. Already solved, for the record** (details §13.13): load bounce growing (late force → velocity correction); damping not felt by
+the load (→ added in our readout); force error growing with distance (→ moving origin); cable pushing at its ends (→ clamp);
+empty `plot_ids` crashing the load plot (→ `if with_load and plot_ids`).
+
+## 12. Where we are (updated 2026-12-13)
+
+**Everything below is in the code and works (verified, not validated):** load as a 6-DoF body (`sim/load.py`), 4 Newton cables
+(`sim/cables.py`), coupled to the real carriers in `main.py` (tests "G" straight flight, "H" climb + bank), plots, 3D replay.
+Cable setup: nylon-like (§12a), 30 m, 30 free segments of 1 m, 0.1 m holders, per-cable moving origin, 10 substeps, 20
+iterations, CUDA graph, end force = λ + damping, clamped to pull only, velocity correction after the cable solve.
+**How to read this file:** §13 explains it all from zero; §12d holds the decisions; §12e the first flights; §12f the open
+problems; §1–11 the history.
+**NEXT (user, 2026-12-13): (1) drag on the load, (2) drag on the cables.** Start with the physics, point by point, at §12f A.
+Then: load and cables in the collision check; slack → taut test; runtime; control of the carriers.
 
 ---
 ---
@@ -673,6 +768,8 @@ Lines 4–7 are one recorded CUDA graph in the prototype.
   - load joint: parent = load holder, child = first segment. The cable pulls the load toward the cable: **f_load = +λ**;
   - carrier joint: parent = last free segment, child = carrier holder. The carrier is pulled back toward the cable:
     **f_carrier = −λ**.
+- *Clamp (2026-12-13):* if the total force (λ + damping) points against the cable direction, the cable would be pushing: it is
+  set to zero (`pull_only`), on the load and on the carrier.
 - *Why λ at the joint is the force on the body:* the holder has no dynamics; whatever the joint pulls on it is passed to
   the body holding it.
 - *Why the two ends differ:* the carrier end also carries the cable's weight: 25.6 vs 24.5 N at rest.
@@ -729,6 +826,9 @@ Lines 4–7 are one recorded CUDA graph in the prototype.
 | 9 | damping switched on, load not damped | Newton's damping is not in λ | add c × stretching speed in the readout | exp 6, 7 |
 | 10 | tension shifted with Newton's damping | probably float32 again (not proven) | Newton's damping off | exp 7 |
 | 11 | CUDA graph ignores changes | argument values are frozen at capture | everything that changes goes in GPU arrays | exp 1e |
+| 12 | carriers pulled together, crash at ≈ 5 s | leaning cables, no control | vertical cables for tests; control later | §12e 1 |
+| 13 | carriers bob, growing slowly | aircraft pitch + cable spring (physics of our model) | none yet | §12e 2 |
+| 14 | cable pushes (−12 N) | chain of sticks folds with a delay | end force clamped to pull only | §12e 3 |
 
 General lessons: (a) test each piece against a case with a hand answer before connecting it; (b) more solver iterations
 or substeps did not fix precision problems; (c) a growing oscillation is a property of the time scheme, predictable on
@@ -763,6 +863,8 @@ and the carriers drift together (load relative to carriers: 3 mm in the same run
 problem now; a per-environment origin would remove it.
 
 ### 13.15 Approximations and open items
+0. **New (2026-12-13): §12e**: carriers bob on their cables (aircraft pitch + cable spring, not numerical); a cable end force
+   that would push is set to zero.
 1. **E = 3 GPa: PARKED (user, 2026-12-12).** Bulk nylon; a measured nylon mooring rope is 0.8–0.9 GPa at low load, up to
    ≈ 3.1 GPa at high load (§12d point 7). Real ropes are also nonlinear. A softer cable → lower ω, safer ωΔt.
 2. τ is a ballpark (other rope, lower frequency, one matched frequency).
