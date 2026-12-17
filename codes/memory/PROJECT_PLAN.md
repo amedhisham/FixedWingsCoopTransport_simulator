@@ -206,7 +206,7 @@ Raised while specifying Modules 1–3 of `SIM_MODEL_NOTES.md`. Items already rec
   The code structure already supports a swap (modules return derivatives; only the kernel knows the scheme).
 - **float32 round-off accumulates linearly in long integrations** (for the integrator upgrade / Δt study). Found in Module 3 stage 2 validation (2026-12-01): adding the same increment dt·v to the position every step rounds the same way each time, so the error grows with the number of steps rather than averaging out (hover case: exactly zero acceleration in float32, yet 12 mm off after 1000 steps; an aircraft 4.5·10⁶ m away: 16.7 m, i.e. relative 4·10⁻⁶ ≈ 30× float32 precision). Consequence: a smaller Δt cuts Euler's error but can increase the round-off, so at some Δt the two meet. Small for now; revisit with the Δt study. Remedies if needed: positions relative to a nearby origin, float64 for position only, compensated (Kahan) summation.
 - **Aircraft–load coupling: professor's direction 2026-12-03 (§8.0):** carriers and payload at the same time
-  level, then the Newton cable model gives the new tension; detailed document from the professor pending.
+  level, then the Newton cable model gives the new tension; the professor's material **arrived as a Simulink model of a similar system; reviewed by the user, our coupling is based on it (user, 2026-12-14; see `CABLE_SIMULATION_NOTES.md` §1 and §12d)**.
   Earlier analysis kept below.
 - **Aircraft–load coupling scheme (for the cable module; to discuss with the professor).** Two first-order options
   (x = position and velocity; f_j = cable force on aircraft j):
@@ -370,10 +370,15 @@ One line each; the details are where the pointer says. Not decisions, only "come
 | Dyneema cable: two cables, elastic catenary, λ + D, ... | 12-11 | CABLE §6, §12a |
 | slack → taut snap test; cable collisions; slack and break flags | 12-11 | CABLE §12c item 3, §12f |
 | ground contact of the load (take-off, landing) | 12-12 | §8.0 item 2e |
+| cable force noise at small dt (float32 world positions); candidates: float64 positions, or another solution. Avoided for now by flying tests G/H at 100 m | 12-14 | CABLE §12f B5 |
 | sourced nylon damping and diameter | 12-12 | CABLE §12d point 7, §13.15 |
 | **Collisions** | | |
 | aircraft–aircraft test and tunnelling, before close formation | 12-10 | §8.0 item 2b |
 | collision boxes derived from the airframe numbers | 12-08 | `SIM_MODEL_NOTES.md` §0.4 point 3 |
+| **Controller / planning** | | |
+| inverse map with the surfaces' effect on lift, drag and side force (paper's iteration after eq. 28; side force conflicts with β = 0); and relaxing β = 0 itself (paper Sec. III-B, "can of worms", user) | 12-15 | §8.0 item 5b |
+| pipeline trajectory → map → simulator → feasible?/plots; trajectory generator from x(t), y(t) samples; reports folder | 12-15 | §8.0 item 5b |
+| trajectory module: desired load state → wrench → cable forces → carrier paths (separate module, before the inverse map) | 12-14 | §8.0 item 5b |
 | **For the professor (pending discussion)** | | |
 | role of the inverse controller | 12-10 | §8.0 item 5, §8.1 |
 | cable length and system sizing | 12-10 | §8.1, `SIM_MODEL_NOTES.md` §0.5 |
@@ -389,7 +394,7 @@ One line each; the details are where the pointer says. Not decisions, only "come
 | plots of aero forces and moments, saturation flags | 12-07 | §7.1b |
 | FLU / FRD option for plotted angles | 12-07 | §7.1b |
 | telling overlapping environments apart; a proper 3D aircraft model | 12-08 | §9.8 |
-| crashed aircraft turns red | 12-08 | `SIM_MODEL_NOTES.md` §0.4 point 1 |
+| crashed objects turn red in the replay: aircraft, and now also load and cables | 12-08, again 12-14 | `SIM_MODEL_NOTES.md` §0.4 point 1 |
 
 
 ## 8. Open questions
@@ -409,7 +414,7 @@ Meeting material: `documentation/meeting_2026-12-03/` (`meeting.tex`/`.pdf`, `me
    plug its numbers into our simulator and compare (§7.1b). Our planned tests are fine in addition.
 5. **Coupling: no mixed time levels** between carriers and payload. Update carriers and payload (same step), these
    states are the input to the Newton cable model, which returns the new tension. The professor will send a
-   detailed document on coupling; the exact scheme is pending that document.
+   detailed document on coupling: **arrived as a Simulink model of a similar system; reviewed by the user, our coupling is based on it (user, 2026-12-14; see `CABLE_SIMULATION_NOTES.md` §1 and §12d)**.
 Not reported back (assumed fine or not discussed): D_ω drop, force decomposition, airframe choice, τ_prop.
 
 **WORK AGENDA (next days, from 2026-12-03; order may change when the coupling document arrives):**
@@ -447,7 +452,7 @@ Not reported back (assumed fine or not discussed): D_ω drop, force decompositio
      **Status 2026-12-13:** wired into `main.py` (test "G"); wide load 5 × 5 m; findings in `CABLE_SIMULATION_NOTES.md` §12e
      (carriers pulled together without control; carriers bob on their cables, an aircraft-model effect; cables clamped to
      pull only). Load and cables are in the replay. **TO DO NEXT, in this order (user, 2026-12-13):
-     (1) aerodynamic drag on the load and (2) drag on the cables (TOP PRIORITY)**; then: load in the collision model
+     (1) aerodynamic drag on the load and (2) drag on the cables (TOP PRIORITY)**; (collisions of load and cables: done 2026-12-14); then: ~~load in the collision model~~
      (load–ground, load–aircraft, cables); slack → taut snap test; runtime; control of the carriers.
      Reason seen in test "H" (climb + banked turn, same commands for all carriers, no control): the load swings out to 75°
      and its swing hardly dies out, because nothing but the cables acts on it.
@@ -500,13 +505,98 @@ Not reported back (assumed fine or not discussed): D_ω drop, force decompositio
    To raise with the professors (the 2026-12-03 meeting only placed the inverse controller "outside the simulator").
    **PARKED (2026-12-10) until the user has discussed it with the professor.**  a **new inverse
    controller** may need to be designed (not the paper's map as is); to be thought through then.
+   **5b. Agreed with the user 2026-12-14 (nothing coded yet). PRIORITY NOW: the paper's inverse map, before drag**, so that the
+   discussion with the professors is productive.
+   - The map is **not a controller**: no feedback, the actual state never enters (paper, Sec. I: "trajectory inversion ... rather
+     than a control-law structure").
+   - Structure: trajectory module (4 paths and f_ext(t) for all t) → inverse map for each carrier separately → T(t), u(t) →
+     `T_sched`, `u_sched`. τ_ext = 0 (cable at the CoM), no wind.
+   - **f_ext is known, not measured:** the plan makes forces and paths together. A later closed loop has one job, keeping everyone
+     on the trajectory; the force then follows, more or less. Check by plotting planned against actual f_ext.
+   - **Solving for α (step 6), for the meeting / a slide (2026-12-15):** eq. 29 with our FULL lift and drag curves (C_L0, stall), not the
+     paper's linear ones (their simplification; the general eq. 23 allows any curves). Solved by **bisection** on [α_lo, α_hi], with
+     α_hi below stall: no derivative of the curves needed, always stays in the valid range, and only one root there (residual
+     falls with α below stall). **The sign check at the two ends is a feasibility test for free:** same sign at both ends →
+     no α can give the required force at that sample → NaN = "not flyable here". (+,+): not enough lift even at the edge of stall
+     (too slow, too tight a turn); (−,−): too much lift even at α_lo (needs strongly negative lift). T is kept with its sign
+     (eq. 23 hides it under a square root): T < 0 = path asks to brake harder than drag can → also not flyable.
+     Code: `codes/control/inverse_map.py` (`trajectory_frame` steps 0–3, `solve_alpha_thrust` step 6, `attitude` step 4).
+   - **Derivatives in steps 7–8, FOR THE PROFESSOR (2026-12-15; professor likes clean analytical solutions):** R is built from v
+     (→ e_a) and F_req = m a − m g − f_ext (→ n), so ω needs ȧ and ḟ_ext, and ω̇ needs ä and f̈_ext (user's point: only the
+     derivatives of the force are needed, then the unit-vector and cross-product rules mechanically). **But α(t) also changes**:
+     ċ contains α̇, and α comes from solving eq. 29, so α̇ (and α̈ for ω̇) needs implicit differentiation of eq. 29: the messy
+     part. Paper's circle: α constant, α̇ = 0, analytic is easy. Van Goor paths: p(t), f(t) are smooth formulas, so jerk, snap,
+     ḟ, f̈ are available exactly. **Our choice: numerical** (differences of R between neighbouring samples): handles α̇ for
+     free, works on any sampled path, error tiny for smooth paths and small Δt. The analytic version can replace it later
+     (e.g. inside an optimiser) without changing anything else. Ask the professor whether the analytic route is wanted.
+     **Is the numerical Ṙ "valid"?** A rotation's derivative must be a pure turn, Ṙ = [ω]× R (each axis: ė ⊥ e). Central differences
+     (np.gradient) take the chord, not the tangent, so they add an O(Δt²) error that also contains invalid stretch/shear parts. **Eq. 24
+     filters these out:** ω = ½ Σ e × ė = the antisymmetric part of Ṙ Rᵀ; the symmetric (stretch/shear) part cancels. Only the
+     small error in the valid part remains. Tested 2026-12-15 on a rotation with known body rates, Δt = 0.002 s: ω error 2e-6 rad/s,
+     ω̇ 6e-6 rad/s² (3e-3 at the two end samples, with edge_order=2; 0.5 without). ω̇ is a plain vector: no constraint.
+     scipy `RotationSpline` tested too: ω fine (body frame, 7e-5), but its "angular acceleration" matches neither the body nor
+     the world derivative (error 0.12): not used. scipy `elementwise.find_root` used for α (identical to our bisection).
+   - **FIRST OPEN-LOOP FLIGHT, FOR THE PROFESSOR (test "I" in `main.py`, 2026-12-15).** Level circles, no cable, V = 25 m/s,
+     radii 80 / 100 / 150 / 200 m, Aerosonde, dt = 0.002; map → `make_flyable` → T_sched, u_sched; start state from the map.
+     Map: 0 infeasible samples. Flight: on the circle for the first seconds (0.06–0.14 m off after 1 s), then the bank fades;
+     the wide circles roll through wings level at ≈ 45 s and spiral-dive the other way (200 m: bank 17.7° → −55° at 60 s,
+     455 m off, speed 25 → 34 m/s, β up to 1.2°). 80 m barely affected (38.5° → 34°).
+     **Deciding test (scratch, same coefficients zeroed in map AND simulator):** zeroing C_Y_δa, C_Y_δr → still spirals;
+     zeroing C_L_q, C_L_δe, C_D_δe → much better (200 m: 140 m off at 60 s); **zeroing all five → every circle holds 60 s
+     to ≤ 0.3 m, bank constant, still open loop.** So: (1) the map and our whole chain are right (incl. FRD sandwich);
+     (2) the drift comes entirely from the paper's simplifications (step 5: surfaces/pitch rate do not change lift; side
+     force left out of the β = 0 frame), the q/elevator lift terms the most; (3) wide, gentle circles are most sensitive
+     (spiral mode suspected, not checked separately). Fix: the paper's iteration (parked item). Meeting point: "step 5 is not
+     harmless: with it an open-loop circle is lost within a minute; without the mismatch the same circle holds exactly."
+     **Suggested fix, from the paper (Step 9, "Remark on coupling and feasibility", after eq. 28):** "Steps 5–9 should be
+     iterated: initialize with u = 0, solve for α, T, compute a new u, and update the aerodynamic forces in (20) until
+     convergence." Covers the elevator terms (C_L_δe, C_D_δe) as written; the pitch-rate lift (C_L_q) fits the same loop
+     (q known after step 7; our extension, not in the paper); the side force (C_Y_δa, C_Y_δr) is NOT covered (needs β ≠ 0).
+     **User (2026-12-15): this has priority, before attaching any cable.** Not designed or coded yet; my sketch only:
+     ΔC_L = C_L_q (c̄/2V) q + C_L_δe δe, ΔC_D = C_D_q (c̄/2V) q + C_D_δe δe added to the curves in step 6 (per-sample arrays
+     passed to find_root as args), loop until u stops changing. Expected test: with C_Y_δa, C_Y_δr removed from the simulator
+     the circles should then hold; with the full simulator the remaining drift = side force only.
+   - **Paper, Sec. V, possible typo (2026-12-14, my arithmetic):** L = 20 m, θ = 60° and r = 18.544 m do not agree (20 sin 60° = 17.32 m);
+     18.544 m fits θ ≈ 68°. The zero-bank tension 16 N of Fig. 2 fits r = 18.544 m. Worth a word with the authors / professor.
+   - **Decision (user, 2026-12-15): the map ignores C_L_q, C_L_δe, C_D_δe, C_Y_δa, C_Y_δr for now** (as the paper); the
+     iteration above is the next step.
+   - **TO DO (user, 2026-12-15): a full pipeline from trajectory data to validation.** Not designed yet.
+     1. **Pipeline file / clean plugin:** input = trajectory (per carrier) → inverse map → `make_flyable` → simulator run →
+        output = feasible or not (map flags + simulator outcome: crashes, how far off the path) + the run's plots / replay.
+     2. **Trajectory generator:** plug in arrays x(t), y(t) (z(t)) of samples → the p, v, a (and f_ext) the map needs.
+        (My idea, not agreed: a smooth fit, e.g. scipy `CubicSpline` / `make_interp_spline`, and its derivatives.)
+     3. **A folder for reports** (map reports, run summaries) instead of files dumped where the script runs
+        (2026-12-15: `inverse_map_report_ac*.txt` landed in the repo root).
+   - Trajectory module (parked, separate): forces first, desired load state → wrench → f = G†w_d + Nλ → paths.
+   - Showcase, open loop: (1) one aircraft on the paper's circle (Sec. IV), which also checks the map; (2) the full system
+     flying the van Goor trajectory with a **stationary load**. Failure expected; it is the point: better trajectories or feedback needed.
 6. **Coupling.** Rough direction already given (§8.0 item 5): carriers and payload updated at the same time level,
    their new states go into the Newton cable model, which returns the new tension for the next step; no mixed time
-   levels. Refine when the professor's detailed document arrives.
+   levels. The professor's material **arrived as a Simulink model of a similar system; reviewed by the user, our coupling is based on it (user, 2026-12-14; see `CABLE_SIMULATION_NOTES.md` §1 and §12d)**.
 7. **Housekeeping:** **Done 2026-12-07** (`airframe` variable in `main.py`, `inertia_FLU` in `params.py`). Move m, I_B and the limits (δ_max, T_min, T_max) into the airframe dict (§7.1).
 8. **Source the dummy placeholders** (`SIM_MODEL_NOTES.md` C.4c): δ_a,max, δ_e,max, δ_r,max (0.5 rad), T_min (0 N),
    T_max (10⁶ N) are invented, not real numbers. Source them with the airframe (ties to item 3: a benchmark airframe
    would come with its own limits).
+
+### 8.2 Meeting preparation (collected 2026-12-14/15; the user picks what to discuss and show; nothing decided)
+Draft, to be turned into the LaTeX document + slides (feedback-meeting-docs-latex). Details behind each line: the pointers.
+- **To show (progress):** load (6-DoF) + 4 Newton cables + coupling (§8.0 2e–2f); dt = 0.002; collisions of load and cables
+  (CABLE §12e-bis); demos (`DEMO_TESTS.md`); inverse map coded + first open-loop flight and the deciding test (§8.0 5b).
+- **Decisions needed:** role of the controller / inverse map (feedforward map + who does feedback); what the load is
+  (mass, size, speed → drag); airframe with real limits (T_max, δ_max, stall: our C_L,max 2.42 too high); cable (length,
+  material, diameter, E); what counts as validation; start the feasibility audit in parallel?
+- **Inverse-map points:** not a controller (paper says so); f_ext known from the plan, closed loop only keeps the trajectory;
+  full lift/drag curves in eq. 29 + bisection/find_root, sign check = free feasibility test, T < 0 kept; numerical
+  derivatives vs analytic (α̇ via implicit differentiation) and why the numerical Ṙ is safe (eq. 24 filters); step 5 not
+  harmless (open-loop result) + the paper's iteration; side force / β = 0 can of worms; zero airspeed = failure (surfaces
+  can do nothing); paper Sec. V typo.
+- **Coupling:** built on the professor's Simulink (massless spring) → Newton cable with mass and sag, velocity correction,
+  damping; open: does their spring have the slack cutoff?
+- **Findings to ask about:** carriers pulled together by leaning cables; bobbing on taut cables (physical?); cables crossing
+  over a still load when carriers fly full circles (geometry; to see in the full-system showcase).
+- **Planned tooling (to mention):** pipeline from trajectory data to validation (map → simulator → feasible?), trajectory
+  generator from sampled x(t), y(t), reports folder (§8.0 5b).
+- **Quick confirmations:** D_ω dropped; force decomposition with β ≠ 0; τ_prop = 0.
 
 ### 8.1 To discuss with the professor (collected 2026-12-02; discussed 2026-12-03, outcomes in §8.0)
 - **MAJOR: explicit Euler is not accurate enough for fast rotation** (`SIM_MODEL_NOTES.md` §2.5). At Δt = 0.01 s,
@@ -603,6 +693,8 @@ Practical setup, written so an agent on the Ubuntu side (without the Windows cha
 ### 9.5.1 Current setup (done 2026-11-30)
 - uv 0.13.10 in `~/.local/bin`.
 - Simulator venv: `.venv` in the project root, system CPython 3.12.3, with `warp-lang 1.19.0`, `numpy`, `matplotlib`. Hardlinks from the uv cache verified on NTFS.
+- **Added 2026-12-15:** `scipy 1.18.1` (`uv pip install --python .venv/bin/python scipy`), also `newton 1.8.0`, `rerun-sdk 0.45.0` earlier.
+  There is no `pyproject.toml` / requirements file: nothing in git records the packages (to add one day).
 - Warp sees `cuda:0` = GeForce GTX 1650 (4 GiB, sm_75), driver 580 (CUDA 13.0). Fine for learning and small batches; large batched runs need the university cluster.
 
 ### 9.6 Framework choice stays open; code is written to survive it

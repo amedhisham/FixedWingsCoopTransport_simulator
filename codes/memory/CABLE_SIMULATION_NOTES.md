@@ -587,6 +587,35 @@ holder). Crashed environments: last shape kept, moved to where the load stopped 
 User: cables "look very rigid": expected while taut (8 cm stretch on 30 m; a tension of 25 N against 1 N of weight leaves
 almost no sag); sag appears only near slack.
 
+## 12e-bis. Decisions 2026-12-14: dt and collisions (agreed with the user; IN the code, typed by the user)
+
+1. **Collisions of load and cables come before drag.**
+2. **dt = 0.002 s with 2 Newton substeps** (substep 1 ms, as before). Why: thin cables and fast bodies must not skip through
+   each other. With the 0.1 m crash threshold a cable acts ≈ 0.2 m thick, so the safe relative speed is ≈ 0.2 / dt: 20 m/s at
+   dt = 0.01, 100 m/s at 0.002 (head-on aircraft ≈ 70 m/s). Cost unchanged: 2.33 s of computing for 3 s of flight against
+   2.23 s (1 environment; one Newton substep ≈ 0.7 ms dominates). dt = 0.001 rejected: twice the cost, more noise (§12f B5).
+   History arrays get 5 times longer: matters for GPU memory with many environments.
+3. **Load** = one kinematic box, **cables** = one capsule per free segment, in the same Newton collision model as the aircraft
+   (detector only). Cable capsules: x_world = x_local + o.
+4. **Every contact (d ≤ 0.1 m) is a crash, for now:** load–ground, load–aircraft, cable–ground, cable–aircraft, cable–load,
+   cable–cable, and a **cable with itself**. Self-contact is not always a knot, but we do not model it accurately and
+   modelling it costs too much now (user). Own reason codes.
+5. **Pairs ignored** (always touching): direct neighbour segments; the last segment with its own carrier; the first with the load.
+6. Cost of Newton's `collide()` with all of this, nothing touching, without our own kernels: normal launch 0.63 / 0.79 / 0.83 ms,
+   CUDA graph 0.026 / 0.16 / 0.78 ms, at 1 / 64 / 512 environments. Building the model: 0.4 / 9 / 68 s (`replicate`: parked).
+
+7. **How it is coded** (`sim/collisions.py`, `main.py`). Each environment has numbered objects: 0–3 aircraft, 4 load, 5–8 cables.
+   `body_of[e, object]` = its Newton body (for a cable: its first segment, the others follow); `obj_of[body]` = the way back.
+   `sync_poses_kernel`, `sync_load_kernel`, `sync_cables_kernel` write the poses, then `collide()`, then `crash_kernel`.
+   Records have one column per object; `crash_reason` = number of the object that was hit, −1 = ground. `names` in main prints them.
+   `check_collisions(0)` comes after the load and the cables are created.
+8. **Checks (verified, 2026-12-14).** Segments placed by hand, 8 environments: cable–cable, –aircraft, –ground, –load, –itself → crash
+   with the right names; 0.15 m apart → near miss 0.15 m; neighbours and normal hanging cables → nothing. Load: 0.15 m above ground
+   (tilted 30°) or under an aircraft → near miss 0.15 m; 0.05 m → crash. In flight: test H 24 s no false alarm; test G with the load
+   at 0.28 m → load hits ground at 0.95 s; test G at 30° → aircraft 1 and 2 at 5.49 s, as before; test H with aileron 0.1 → aircraft 0
+   hits cable 3 at 13.88 s; aileron −0.2 (prototype) → aircraft 1 and 2 hit their OWN cable at 10.83 s (wing beyond 1 m from
+   the attachment). Run time of 24 s of test H: ≈ 26 s with and without the cable check (1 environment, start-up included).
+
 ## 12f. Open problems and worries (state 2026-12-13, all in one place)
 
 **A. Before and while adding drag (next task).** Orders of magnitude, mine, NOT agreed, coefficients from memory:
@@ -615,17 +644,34 @@ dynamic pressure ½ρV² at 5 / 10 / 20 / 40 m/s = 16 / 63 / 254 / 1015 Pa.
    Inverse controller: pending discussion with the professor.
 4. **Damping set by Newton shifts the tension** (sag 0.76 instead of 0.57 N); we avoid it by adding the damping ourselves; the
    cause is probably float32, not proven (§12d point 7).
-5. **Force noise** ≈ 0.1–0.25 N when flying at 1000 m; source probably the float32 world positions, not proven.
+5. **Force noise from float32 world positions (PARKED by the user, 2026-12-14).** Cause now confirmed: same test H, only the
+   start height changed (1000 m, spacing 0.06 mm → 8 m); the extra noise at small dt disappears. Tension at the load end:
+
+   | dt / substeps | height | 0.05–1 s, std | 2–5 s | 5–10 s | 12–18 s | 18–24 s |
+   |---|---|---|---|---|---|---|
+   | 0.01 / 10 | 1000 m | 0.12 | 0.18 | 0.12 | 0.19 | 0.13 |
+   | **0.002 / 2** | **1000 m** | **0.45** | **0.49** | **0.38** | **0.80** | **0.61** |
+   | 0.01 / 10 | 8 m | 0.11 | 0.13 | 0.06 | 0.06 | 0.04 |
+   | 0.002 / 2 | 8 m | 0.11 | 0.11 | 0.06 | 0.05 | 0.08 |
+
+   (N; first column = total std, the others = only the part faster than 1.2 Hz, so the real slow swing is left out.)
+   At dt = 0.001 / 2 substeps and 1000 m: 1.2–2.3 N before the climb, 0.12–0.14 N at 8 m. Trajectories agree: load within 4 cm
+   after 24 s (dt 0.01 vs 0.002). Candidate fixes, none tested: float64 world positions of load and carriers; world
+   positions relative to a local origin; something else.
+   **Workaround for now (user, 2026-12-14):** tests G and H start at 100 m instead of 1000 m (spacing 0.008 mm). Test H, dt = 0.002,
+   part faster than 1.2 Hz in the same five windows: 0.11 / 0.10 / 0.05 / 0.09 / 0.11 N. It avoids the problem, it does not
+   fix it: it returns at high altitude, and perhaps far away horizontally with strongly leaning cables (not tested). Worry, not tested: the bobbing (B1) grows from noise, so it may
+   become visible earlier with dt = 0.002.
 
 **C. Known gaps.**
-1. The load and the cables are NOT in the collision check: the load can pass through the ground or an aircraft unnoticed.
+1. ~~The load and the cables are not in the collision check~~: done 2026-12-14 (§12e-bis).
 2. Aircraft–aircraft detection seen working twice (tests G at 30°), never tested on purpose; tunnelling not fixed (§0.4).
 3. No tension limit: a cable never breaks (§0.6 of `SIM_MODEL_NOTES.md`: to flag like a collision).
 4. `build_cables` refuses a slack start.
 5. Runtime of the full loop with cables not measured. `build_cables` is a Python loop over every cable: slow for thousands
    of environments (same remedy as for the collision model: `replicate`, WARP_NOTES §8).
 6. After a crash Newton keeps running the frozen environment's cables: its forces are meaningless (not plotted).
-7. **Small bug, not fixed:** `CableSim.shape()` uses `self.last_shape`, which does not exist yet if an environment is already
+7. **Small bug, not fixed (cannot happen in `main.py` since 2026-12-14: `shape()` now runs before the first check):** `CableSim.shape()` uses `self.last_shape`, which does not exist yet if an environment is already
    crashed at the very first call (carriers overlapping at t = 0) → AttributeError. Fix: create it in `__init__`.
 8. Nothing here is validated against real data; material values (E, diameter, damping) are ballpark or parked.
 
@@ -639,10 +685,11 @@ empty `plot_ids` crashing the load plot (→ `if with_load and plot_ids`).
 (`sim/cables.py`), coupled to the real carriers in `main.py` (tests "G" straight flight, "H" climb + bank), plots, 3D replay.
 Cable setup: nylon-like (§12a), 30 m, 30 free segments of 1 m, 0.1 m holders, per-cable moving origin, 10 substeps, 20
 iterations, CUDA graph, end force = λ + damping, clamped to pull only, velocity correction after the cable solve.
+**Tests to show, with settings and expected results:** `DEMO_TESTS.md`.
 **How to read this file:** §13 explains it all from zero; §12d holds the decisions; §12e the first flights; §12f the open
 problems; §1–11 the history.
-**NEXT (user, 2026-12-13): (1) drag on the load, (2) drag on the cables.** Start with the physics, point by point, at §12f A.
-Then: load and cables in the collision check; slack → taut test; runtime; control of the carriers.
+**NEXT (user, 2026-12-14): (1) drag on the load, (2) drag on the cables** (dt = 0.002 and collisions of load and cables: done,
+§12e-bis). Start drag with the physics, point by point, at §12f A. Then: slack → taut test; runtime; control of the carriers.
 
 ---
 ---

@@ -6,9 +6,11 @@ from sim.params import AEROSONDE_FRD, MomentCoeffs, ForceCoeffs, coeffs_from_dic
 import matplotlib.pyplot as plt
 from visualization import plotting
 from visualization.replay import replay
-from sim.collisions import build_collision_model, sync_poses_kernel, crash_kernel
+from sim.collisions import build_collision_model, sync_poses_kernel, sync_load_kernel, crash_kernel, sync_cables_kernel
 from sim.load import make_load, load_step
 from sim.cables import CableSim
+from control.inverse_map import inverse_map, make_flyable
+from control.coefficients import simulator_curves
 
 wp.init()
 
@@ -17,7 +19,7 @@ device = "cuda:0"
 N_env = 1
 n_air = 4
 N = N_env * n_air
-dt = 0.01
+dt = 0.002
 T_end = 30.0
 n_steps = int(round(T_end / dt))
 g = 9.81
@@ -25,7 +27,7 @@ g = 9.81
 replay_ids = [(0, 0), (0, 1), (0, 2), (0, 3)]   # (environment, aircraft) pairs to replay in 3D; [] = no replay
 replay_every = 10                                # one replay frame every 10 steps (0.1 s)
 
-plot_ids = []   # (environment, aircraft) pairs to plot
+plot_ids = [(0, 0), (0, 1), (0, 2), (0, 3)]   # (environment, aircraft) pairs to plot
 
 # Airframe: every aircraft parameter comes from this one dict (PROJECT_PLAN §7.1). Swap it to change airframe.
 airframe = AEROSONDE_FRD
@@ -111,7 +113,7 @@ elif TEST in ("E", "F"):
 elif TEST in ("G", "H"):
        # Load on 4 cables, no control: all fly along +x at the same speed, carriers on a cone (cable angle theta_c from
     # the vertical) around the load. Speed and thrust are my level-flight estimate for aircraft + load share (test D scaled).
-    p_load0 = np.array([0.0, 0.0, 1000.0])
+    p_load0 = np.array([0.0, 0.0, 100.0])
     theta_c = np.radians(0.0)
     b_np = np.array(LOAD_BOX["attach"])
     out = b_np * [1.0, 1.0, 0.0]
@@ -127,6 +129,31 @@ elif TEST in ("G", "H"):
     T_np = np.full(N, 18.4 * n_lift, dtype=np.float32)
     omega0_np = np.zeros((N, 3), dtype=np.float32)
     R_np = np.stack([rot_y(-np.radians(0.28))] * N).astype(np.float32)   # nose at trim alpha, as test E       
+elif TEST == "I":
+    # Inverse map, open loop (PROJECT_PLAN §8.0 item 5b): level circles at V_c, one radius per aircraft, centred on
+    # the start corners, no cable. The map gives T(t), u(t) and the start state; the simulator flies them unchanged.
+    V_c = 25.0
+    radii = [65.0, 80.0, 95.0, 110.0]
+    t_map = dt * np.arange(n_steps)
+    C_L, C_D = simulator_curves(airframe)
+    delta_max_np = np.array([airframe["da_max"], airframe["de_max"], airframe["dr_max"]])
+    T_map, u_map = np.zeros((n_steps, n_air)), np.zeros((n_steps, n_air, 3))
+    centres = p0_np[:n_air].astype(np.float64)
+    omega0_np = np.zeros((N, 3), dtype=np.float32)
+    for j, r in enumerate(radii):
+        w_c = V_c / r                                                    # turn rate, counter-clockwise (left turn)
+        radial = np.stack([np.cos(w_c * t_map), np.sin(w_c * t_map), 0 * t_map], axis=1)
+        tangent = np.stack([-np.sin(w_c * t_map), np.cos(w_c * t_map), 0 * t_map], axis=1)
+        out = inverse_map(t_map, V_c * tangent, -V_c * w_c * radial, np.zeros_like(radial), airframe, rho, g, I_B_np,
+                          C_L, C_D, -0.3, 0.41, report_path=f"inverse_map_report_ac{j}.txt")
+        T_map[:, j], u_map[:, j] = make_flyable(out["T"], out["u"], T_min, T_max, delta_max_np)
+        for e in range(N_env):                                           # same start in every environment
+            i = e * n_air + j
+            p0_np[i] = centres[j] + r * radial[0]
+            v0_np[i] = V_c * tangent[0]
+            R_np[i] = out["R"][0]
+            omega0_np[i] = out["omega_B"][0]
+    T_np = np.tile(T_map[0], N_env).astype(np.float32)
 else:
     T_np = np.zeros(N, dtype=np.float32)
     omega0_np = np.array([[0.0, 2.0, 0.0],
@@ -150,7 +177,11 @@ if TEST in ("E", "F"):
     u_sched[k_on:k_off, :, 2] = dr_pulse     # rudder pulse
 elif TEST == "H":
     T_sched[int(round(1.0 / dt)):] *= 2.0                                     # from 1 s: double thrust -> climb
+    # u_sched[step, aircraft, surface]: surface 0 = aileron, 1 = elevator, 2 = rudder [rad]
     u_sched[int(round(10.0 / dt)):int(round(11.0 / dt)), :, 0] = 0.02           # 5-6 s: aileron pulse -> bank right
+elif TEST == "I":
+    T_sched[:] = np.tile(T_map, (1, N_env))                                    # same commands in every environment
+    u_sched[:] = np.tile(u_map, (1, N_env, 1))
 
 p = wp.array(p0_np.reshape(N_env, n_air, 3), dtype=wp.vec3, device=device)
 v = wp.array(v0_np.reshape(N_env, n_air, 3), dtype=wp.vec3, device=device)
@@ -176,41 +207,52 @@ V_a_hist = wp.zeros((n_steps, N_env, n_air), dtype=float, device=device)
 # Collision detection (SIM_MODEL_NOTES.md §0.4): near miss below d_warn (= Newton's detection gap), crash below d_crash
 d_warn = 0.2
 d_crash = 0.1
-coll_model, coll_state, coll_pipe, contacts, body_of, env_of, air_of = build_collision_model(
-    AIRCRAFT_PARTS, N_env, n_air, d_warn, device)
+
+with_load = TEST in ("G", "H")
+names = [f"aircraft {j}" for j in range(n_air)]                           # the objects, in table order
+if with_load:
+    names += ["load"] + [f"cable {i}" for i in range(n_air)]
+
+n_obj = len(names)
+coll_model, coll_state, coll_pipe, contacts, body_of, env_of, obj_of = build_collision_model(
+    AIRCRAFT_PARTS, N_env, n_air, d_warn, device, load=LOAD_BOX if with_load else None,
+    cable=CABLE if with_load else None)
 done = wp.zeros(N_env, dtype=int, device=device)                          # 1 = environment crashed (frozen)
 env_crash_step = wp.full(N_env, -1, dtype=int, device=device)             # state index of the crash, -1 = none
-crash_step = wp.full((N_env, n_air), -1, dtype=int, device=device)        # per aircraft
-crash_reason = wp.zeros((N_env, n_air), dtype=int, device=device)         # 1 = ground, 2 = aircraft-aircraft
-near_miss_hist = wp.full((n_steps + 1, N_env, n_air), float("inf"), dtype=float, device=device)
+crash_step = wp.full((N_env, n_obj), -1, dtype=int, device=device)        # per object
+crash_reason = wp.full((N_env, n_obj), -1, dtype=int, device=device)      # object it hit, -1 = ground
+near_miss_hist = wp.full((n_steps + 1, N_env, n_obj), float("inf"), dtype=float, device=device)
 
 # One collision check of the current state (index k_state): sync poses -> Newton collide -> crash kernel
 def check_collisions(k_state):
     wp.launch(sync_poses_kernel, dim=(N_env, n_air), inputs=[p, R, body_of, coll_state.body_q], device=device)
+    if with_load:
+        wp.launch(sync_load_kernel, dim=N_env, inputs=[load, body_of, n_air, coll_state.body_q], device=device)
+        wp.launch(sync_cables_kernel, dim=(N_env, n_air, CABLE["n_seg"]),
+                  inputs=[cables.C, cables.states[0].body_q, body_of, n_air, coll_state.body_q], device=device)
+        
     coll_pipe.collide(coll_state, contacts)
     wp.launch(crash_kernel, dim=contacts.rigid_contact_max,
               inputs=[contacts.rigid_contact_count, contacts.rigid_contact_shape0, contacts.rigid_contact_shape1,
                       contacts.rigid_contact_point0, contacts.rigid_contact_point1, contacts.rigid_contact_normal,
                       contacts.rigid_contact_margin0, contacts.rigid_contact_margin1,
-                      coll_model.shape_body, coll_state.body_q, env_of, air_of,
+                      coll_model.shape_body, coll_state.body_q, env_of, obj_of,
                       k_state, d_crash, d_warn, done, env_crash_step, crash_step, crash_reason, near_miss_hist],
               device=device)
-
-check_collisions(0)   # initial state
-
-# Load and cables (SIM_MODEL_NOTES.md §0.7, CABLE_SIMULATION_NOTES.md §12d). The cable force on a carrier is its f_ext.
-with_load = TEST in ("G", "H")
 
 load, cable_shapes = None, None
 if with_load:
     load = make_load(LOAD_BOX, np.tile(p_load0, (N_env, 1)), v0_np.reshape(N_env, n_air, 3)[:, 0],
                      np.stack([np.eye(3)] * N_env), n_steps, device)
-    cables = CableSim(CABLE, load, p, v, f_ext, v_hist, done, dt, g, m, device)
+    cables = CableSim(CABLE, load, p, v, f_ext, v_hist, done, dt, g, m, device, substeps=2)
     cable_shapes = [cables.shape()]                                      # for the replay, every replay_every steps
     f_load_hist = wp.zeros((n_steps + 1, N_env, n_air), dtype=wp.vec3, device=device)
     f_carrier_hist = wp.zeros((n_steps + 1, N_env, n_air), dtype=wp.vec3, device=device)
     wp.copy(f_load_hist[0], load.f_cable)
     wp.copy(f_carrier_hist[0], f_ext)
+
+check_collisions(0)   # initial state
+
 
 wp.copy(p_hist[0], p)
 wp.copy(v_hist[0], v)
@@ -249,12 +291,12 @@ if low_np.any():
     
 # Collision summary (records reviewed after the run, §0.4)
 cs, cr, nm = crash_step.numpy(), crash_reason.numpy(), near_miss_hist.numpy()
-reasons = {1: "ground", 2: "aircraft-aircraft"}
+hit_name = lambda e, j: "ground" if cr[e, j] < 0 else names[cr[e, j]]
 for e, j in np.argwhere(cs >= 0):
-    print(f"CRASH env {e} aircraft {j}: t = {cs[e, j] * dt:.2f} s, reason = {reasons.get(int(cr[e, j]), cr[e, j])}")
+    print(f"CRASH env {e} {names[j]}: t = {cs[e, j] * dt:.2f} s, hit {hit_name(e, j)}")
 for e, j in np.argwhere(np.isfinite(nm).any(axis=0)):
     ks = np.where(np.isfinite(nm[:, e, j]))[0]
-    print(f"near miss env {e} aircraft {j}: {len(ks)} steps, t = {ks[0] * dt:.2f}..{ks[-1] * dt:.2f} s, "
+    print(f"near miss env {e} {names[j]}: {len(ks)} steps, t = {ks[0] * dt:.2f}..{ks[-1] * dt:.2f} s, "
           f"min d = {nm[ks, e, j].min():.3f} m")
     
 # ============================================================
@@ -284,9 +326,9 @@ for e_plot, j_plot in plot_ids:
     k_c = int(env_crash_step.numpy()[e_plot])     # state index of this environment's crash, -1 = none
     if k_c >= 0:
         if cs[e_plot, j_plot] >= 0:               # this aircraft crashed
-            label = f"CRASH ({reasons[int(cr[e_plot, j_plot])]})"
+            label = f"CRASH (hit {hit_name(e_plot, j_plot)})"
         else:                                     # another aircraft of the environment crashed: frozen with it
-            label = f"env frozen: aircraft {np.where(cs[e_plot] >= 0)[0].tolist()} crashed"
+            label = f"env frozen: {', '.join(names[j] for j in np.where(cs[e_plot] >= 0)[0])} crashed"
         plotting.mark_crash(figs, k_c * dt, t[-1], label, p_h[k_c])
 
     

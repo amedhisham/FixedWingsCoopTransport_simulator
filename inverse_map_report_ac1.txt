@@ -1,0 +1,5 @@
+inverse map: not flyable at 0 of 30000 samples
+  no_alpha            0 samples
+  T_negative          0 samples
+  T_too_high          0 samples
+  surface_limit       0 samples

@@ -120,6 +120,10 @@ and sets the flag.
 
 ## 0.4 Collision detection (decided 2026-12-08; implemented 2026-12-10; ground crash test passes)
 
+**Update (2026-12-14):** load and cables are in the check too; `crash_reason` is now the number of the object hit (−1 = ground),
+not a reason code; `air_of` is now `obj_of`; dt = 0.002 s. Details: `CABLE_SIMULATION_NOTES.md` §12e-bis. The text below is
+the aircraft-only state.
+
 **Status (2026-12-10):** code in `codes/sim/collisions.py` (`build_collision_model`, `sync_poses_kernel`,
 `record_contact`, `crash_kernel`), freeze block in `carrier_step` (`sim/carrier_kernel.py`, new arg `done` after `low_airspeed`),
 `AIRCRAFT_PARTS` in `sim/params.py` (meshes.py and main.py import it), wiring in `main.py` (`check_collisions(k_state)`
@@ -1383,6 +1387,11 @@ Moot since §3.6: C_Yβ is used in FRD via the sandwich (§1.3b).
 **Code layout (updated 2026-12-07).** Modules follow the notes file by file; physics files contain only
 `@wp.func`s that take and return one aircraft's value types.
 
+- **`codes/control/` (added 2026-12-15, outside the simulator, NumPy/scipy):** `inverse_map.py` (paper Sec. III: `trajectory_frame`
+  steps 0–3, `solve_alpha_thrust` step 6 eq. 29 with scipy `find_root`, `attitude` step 4, `body_rates` step 7, `required_moment`
+  step 8, `surfaces` step 9 with the FRD sandwich, `feasibility` + `intervals` flags/report, `inverse_map` the chain,
+  `make_flyable` hold + clip); `coefficients.py` (`simulator_curves`: NumPy copies of `lift_coeff`, `drag_coeff`, checked
+  against Warp to 7e-6). Used by test "I" in `main.py`. Details: `PROJECT_PLAN.md` §8.0 item 5b.
 - `codes/sim/air_data.py`: `air_data` (§0.2).
 - `codes/sim/translational.py` (Module 3): `translational_dynamics` (eqs. 13, 11, 2, 1; returns the **derivatives**
   (ṗ, v̇), does not integrate; T clamped inside), `lift_coeff` (eqs. 4.9–4.10), `drag_coeff` (eq. 4.11) and
